@@ -10,6 +10,11 @@ use DomainException;
  */
 class QualityRuleViolation extends DomainException
 {
+    public static function orderHasNovelty(string $ref, string $novelty): self
+    {
+        return new self("La OF {$ref} tiene una novedad con SAP sin resolver ({$novelty}). No se crea ningún documento en SAP de esta OF, tampoco el traslado a no conforme, hasta corregirla y reintentarla.");
+    }
+
     public static function unreadableQr(): self
     {
         return new self('Lo leído no es el QR de una estiba de esta aplicación.');

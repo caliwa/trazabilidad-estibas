@@ -4,6 +4,7 @@ namespace Tests\Concurrency;
 
 use App\Domain\Integration\Enums\PalletHold;
 use App\Domain\Transfers\Enums\TransferStatus;
+use App\Domain\Transfers\InventoryTransferLifecycle;
 use App\Enums\Role;
 use App\Integrations\Sap\Fake\FakeScenario;
 use App\Models\InventoryTransferPallet;
@@ -13,7 +14,8 @@ use Tests\Concerns\BuildsTransfers;
 
 /**
  * Intentos concurrentes de trasladar la misma estiba. The count requests the
- * transfer once; what can race is the manual retry after SAP rejected it.
+ * transfer once; what can race is the manual request after a transfer SAP
+ * rejected was closed as failed.
  * Several people retry the same pallets at once: each pallet ends up in at
  * most one active or confirmed transfer.
  */
@@ -25,9 +27,16 @@ class TransferConcurrencyTest extends ConcurrencyTestCase
     {
         $this->seed(RolesAndPermissionsSeeder::class);
         $this->sap()->queueTransferScenarios(FakeScenario::Reject, FakeScenario::Reject, FakeScenario::Reject);
-        $pallets = $this->auditedPallets(['L-1', 'L-1', 'L-1']);
-        $this->assertTrue($pallets->every(fn ($p) => $p->transfer_status === TransferStatus::Failed));
+        // One order each: SAP's refusal leaves a novelty that stops the rest of its own order.
+        $pallets = collect([$this->auditedPallets(['L-1'])->sole(), $this->auditedPallets(['L-1'])->sole(), $this->auditedPallets(['L-1'])->sole()]);
         $user = User::factory()->create()->assignRole(Role::TraceabilityAdmin->value);
+
+        // Closed as failed (SAP refused them, so nothing exists there): free to be requested again.
+        foreach ($pallets as $pallet) {
+            app(InventoryTransferLifecycle::class)->failAfterProof($this->transferOf($pallet)->id, $this->transferCtx($user), 'Rechazado por SAP');
+        }
+        $pallets = $pallets->map(fn ($p) => $p->refresh());
+        $this->assertTrue($pallets->every(fn ($p) => $p->transfer_status === TransferStatus::Failed));
 
         // Overlapping selections in different orders, so the lock order matters too.
         $selections = [[0, 1, 2], [2, 1, 0], [1, 2], [0], [2, 0], [0, 1, 2]];

@@ -34,7 +34,7 @@ final class BoxQr
     {
         $scanned = preg_replace('/[\p{Cc}\p{Cf}]/u', ' ', $scanned) ?? $scanned;
 
-        if (preg_match('/(?:\][A-Za-z][0-9A-Za-z]\s*)?TRZB\X([0-9a-f]{32})/iu', $scanned, $m) !== 1) {
+        if (preg_match('/^\s*(?:\][A-Za-z][0-9A-Za-z]\s*)?TRZB\X([0-9a-f]{32})\s*$/iu', $scanned, $m) !== 1) {
             return null;
         }
 

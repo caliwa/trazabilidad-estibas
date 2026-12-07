@@ -19,7 +19,7 @@ No lee cajas, no cierra estibas y no entra a la Estación de producción. La Est
 
 - Cuatro contadores: en estibado, por paletizar, por etiquetar y para recibo.
 - **Por paletizar y etiquetar:** las estibas cerradas, con los mismos botones y reglas de la Estación (confirmar paletizado, imprimir, reimprimir con motivo, confirmar etiqueta aplicada). La confirmación por lectura usa el mismo campo de lectura de cajas, así que sirve con PDA, lector o cámara.
-- **Listas para recibo de producción:** las etiquetadas sin recibo, agrupadas por OF, con el botón **Generar recibo**. Abre Recibos de producción con esa OF ya escogida. Allí siguen aplicando todas las reglas, incluido el límite de recibos por OF.
+- **Listas para recibo de producción:** las etiquetadas sin recibo, agrupadas por OF, con el botón **Generar recibo**. Abre Recibos de producción con esa OF ya escogida. Allí siguen aplicando todas las reglas del recibo.
 - **En estibado (solo consulta):** las estibas que se están llenando, con su avance.
 
 Usuario de prueba: `patinador@example.com` (`RoleUsersSeeder`).

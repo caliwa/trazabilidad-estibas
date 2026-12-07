@@ -25,6 +25,18 @@ class AuditRuleViolation extends DomainException
         return new self("La estiba {$code} no tiene recibo confirmado en SAP: todavía no se puede auditar.");
     }
 
+    public static function orderHasNovelty(string $ref): self
+    {
+        return new self("La OF {$ref} tiene una novedad con SAP sin resolver: no se puede contar hasta que se corrija.");
+    }
+
+    public static function orderAtLimit(string $ref, int $limit): self
+    {
+        $rest = $limit < 100 ? 'Para trasladar el '.(100 - $limit).' % restante' : 'Para trasladar lo que falta';
+
+        return new self("Ya se trasladó el {$limit} % de las cantidades de la OF {$ref} a la bodega 05. {$rest} hay que cerrar primero la OF en SAP. Si producción debe continuar, el supervisor de producción la habilita en el Tablero de OF.");
+    }
+
     public static function alreadyTransferred(string $code): self
     {
         return new self("La estiba {$code} ya fue trasladada.");

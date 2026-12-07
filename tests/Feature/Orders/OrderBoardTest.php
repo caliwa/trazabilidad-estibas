@@ -5,7 +5,6 @@ namespace Tests\Feature\Orders;
 use App\Domain\Audits\Actions\StartBlindCount;
 use App\Domain\Audits\Actions\SubmitBlindCount;
 use App\Domain\Orders\Actions\SyncReleasedOrders;
-use App\Domain\Orders\Actions\UnlockOrderReceipts;
 use App\Domain\Orders\Enums\OrderStage;
 use App\Domain\Orders\OrderProgress;
 use App\Domain\Orders\OrderSyncStatus;
@@ -60,12 +59,6 @@ class OrderBoardTest extends TestCase
     private function ctx(?User $user = null): TraceContext
     {
         return TraceContext::forUser($user ?? $this->admin, Origin::Web, (string) Str::uuid());
-    }
-
-    private function unlockReceipts(ProductionOrder $order): void
-    {
-        $supervisor = $this->userWithRole(Role::ProductionSupervisor);
-        app(UnlockOrderReceipts::class)->handle($supervisor, $order->id, 'Sigue la producción', $this->ctx($supervisor));
     }
 
     private function sync(): void
@@ -178,8 +171,6 @@ class OrderBoardTest extends TestCase
         $this->assertSame([OrderStage::ReadyToClose, 100, 50], [$p->stage(), $p->receivedPercent(), $p->transferredPercent()]);
         $this->assertFalse($p->allInCedi());
 
-        // Past the receipt limit, more needs the supervisor's go-ahead.
-        $this->unlockReceipts($order);
         $this->receive($order, 'L-3');
         $this->assertSame(OrderStage::OverProduced, $this->progress($order)->stage());
     }
@@ -225,7 +216,6 @@ class OrderBoardTest extends TestCase
         $this->assertNotNull($order->refresh()->ready_to_close_notified_at);
         $this->assertSame(1, TraceEvent::query()->where('event', TraceEventType::ProductionOrderReadyToClose->value)->count());
 
-        $this->unlockReceipts($order);
         $this->receive($order, 'L-3');
         $this->sync();
         Notification::assertSentToTimes($this->admin, OrderReadyToClose::class, 1);
@@ -314,7 +304,7 @@ class OrderBoardTest extends TestCase
 
         $this->actingAs($this->admin)->get(route('orders.index'))
             ->assertOk()
-            ->assertSeeInOrder(['OF liberadas', '4', 'Recibido en 04', 'Transferido a CEDI', 'Listas para cerrar en SAP'])
+            ->assertSeeInOrder(['OF liberadas', '4', 'con cajas leídas', 'Avance en cajas', 'Leídas', 'Recibidas en 04', 'En CEDI', 'Listas para cerrar en SAP', 'Sobreproducción', 'Pendientes en SAP', 'Cerradas en SAP'])
             ->assertSeeInOrder(['33134', 'Sobreproducción', '33128', 'Sin avance'])
             ->assertDontSee('66666');
 
@@ -323,6 +313,34 @@ class OrderBoardTest extends TestCase
             ->assertSee('GELATINA MERCALDAS')->assertDontSee('GELATINA OLIMPICA')
             ->set('stage', '')->set('search', 'olimpica')
             ->assertSee('GELATINA OLIMPICA')->assertDontSee('GELATINA MERCALDAS');
+    }
+
+    public function test_an_order_with_a_sap_novelty_says_it_on_the_board(): void
+    {
+        $this->sync();
+        $this->sap()->queueReceiptScenarios(FakeScenario::Reject);
+        $this->receive($this->order('33128'), 'L-1');
+        $this->receive($this->order('33134'), 'L-2');
+
+        Livewire::actingAs($this->admin)->test('pages::orders.index')
+            ->assertSeeInOrder(['33128', 'Novedad SAP sin resolver'])
+            ->assertSeeHtml('No genera documentos en SAP hasta corregirla')
+            ->set('search', '33134')
+            ->assertDontSee('Novedad SAP sin resolver');
+    }
+
+    public function test_orders_whose_boxes_are_being_read_come_first(): void
+    {
+        $this->sync();
+        // 33131 has boxes read but nothing received yet; 33128 has nothing read.
+        Pallet::factory()->withBoxes(5)->create(['production_order_id' => $this->order('33131')->id]);
+
+        $refs = app(OrderBoardQuery::class)->rows()->map(fn (array $r) => $r['order']->ref)->values()->all();
+        $this->assertSame('33131', $refs[0]);
+        $this->assertGreaterThan(array_search('33131', $refs, true), array_search('33128', $refs, true));
+
+        $this->assertSame(1, app(OrderBoardQuery::class)->kpis()['reading']);
+        $this->assertSame(5, app(OrderBoardQuery::class)->kpis()['boxes']['read']);
     }
 
     private function closeInSap(string $ref): void

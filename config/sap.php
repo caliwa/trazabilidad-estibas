@@ -25,10 +25,11 @@ return [
     ],
 
     /*
-    | Reconciliation of documents whose outcome is unknown. A request is only
-    | sent again after SAP proved it does not exist AND resend_after_minutes
-    | passed since the last send (longer than the SAP timeout, so a slow
-    | original cannot still land).
+    | Reconciliation of documents whose outcome is unknown. Nothing is sent
+    | again on its own: a person retries it (Reintentar envío), and only after
+    | SAP proved it does not exist AND resend_after_minutes passed since the
+    | last send (longer than the SAP timeout, so a slow original cannot still
+    | land). max_send_attempts is no longer used.
     */
     'reconciliation' => [
         'resend_after_minutes' => (int) env('SAP_RESEND_AFTER_MINUTES', 10),

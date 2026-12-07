@@ -9,9 +9,9 @@ use DomainException;
  */
 class ReceiptRuleViolation extends DomainException
 {
-    public static function orderAtLimit(string $ref, int $limit): self
+    public static function orderHasNovelty(string $ref, string $novelty): self
     {
-        return new self("La OF {$ref} ya llegó al {$limit} % de lo planificado. Hay que cerrar la OF en SAP. Si producción debe continuar, el supervisor de producción la habilita en el Tablero de OF.");
+        return new self("La OF {$ref} tiene una novedad con SAP sin resolver ({$novelty}). No se crea ningún documento en SAP de esta OF hasta corregirla y reintentarla.");
     }
 
     public static function noPallets(): self

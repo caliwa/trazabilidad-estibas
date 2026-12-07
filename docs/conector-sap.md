@@ -97,9 +97,9 @@ Por cada recibo se envía:
 | Respuesta de SAP | Resultado |
 |---|---|
 | 201 con DocEntry y DocNum | Creado. Igual se lee de vuelta y se compara antes de confirmar |
-| 4xx con error de SAP (por ejemplo, lote o cantidad no válidos) | Rechazado: el recibo queda fallido y las estibas se pueden pedir otra vez |
+| 4xx con error de SAP (por ejemplo, lote o cantidad no válidos) | Rechazado: el recibo queda pendiente por conciliar con el error de SAP, las estibas retenidas y la OF sin generar otros documentos hasta corregirlo y usar Reintentar envío. Ver `docs/novedades-sap.md` |
 | Timeout, error de conexión, 401 después de volver a iniciar sesión, 408, 429 o 5xx | Incierto: pendiente de conciliación. Nunca se reenvía a ciegas |
-| No se pudo iniciar sesión | Incierto: no se envió nada; la conciliación lo reintenta cuando SAP vuelva |
+| No se pudo iniciar sesión | Incierto: no se envió nada. Queda pendiente; se reintenta a mano con Reintentar envío |
 
 **Sesión**: se inicia al primer uso y se guarda en el proceso. Si SAP responde 401 (sesión vencida), se inicia sesión otra vez y se repite la llamada una sola vez. Un 401 significa que SAP no procesó la llamada, así que repetirla no duplica nada.
 
@@ -113,7 +113,7 @@ Cuando SAP responde 201 (creado), la respuesta trae el recibo completo. Ese docu
 
 ## 3b. Traslado de stock 04 → 05
 
-Lo pide el conteo ciego aprobado, o el botón "Reintentar traslado" del detalle de la estiba si el anterior falló. Se envía así, con los datos del JSON que compartieron:
+Lo pide el conteo ciego aprobado. Si SAP lo rechazó, se reintenta con "Reintentar envío" en el detalle de la estiba. Se envía así, con los datos del JSON que compartieron:
 
 ```json
 {
@@ -138,7 +138,7 @@ Lo pide el conteo ciego aprobado, o el botón "Reintentar traslado" del detalle 
 
 - Una línea por producto y lote. Si van varias estibas del mismo lote, se suman en una línea.
 - **Fijos:** almacenes 04 y 05, el socio `P811022882` y las tres normas de reparto. Vienen de la configuración (sección 2).
-- **Respuesta:** igual que el recibo. Con un 201 se compara lo que SAP respondió (producto, lote, cantidad, almacén de destino y de origen) y se confirma con su DocEntry y DocNum. Si la respuesta no trae las líneas, se lee con `GET /StockTransfers(<DocEntry>)`. Un 4xx claro deja el traslado fallido, con el mensaje de SAP, y la estiba lista para reintentar. Timeout o 5xx: pendiente de conciliación.
+- **Respuesta:** igual que el recibo. Con un 201 se compara lo que SAP respondió (producto, lote, cantidad, almacén de destino y de origen) y se confirma con su DocEntry y DocNum. Si la respuesta no trae las líneas, se lee con `GET /StockTransfers(<DocEntry>)`. Un 4xx claro deja el traslado pendiente por conciliar, con el mensaje de SAP, y la OF bloqueada hasta usar Reintentar envío. Timeout o 5xx: pendiente de conciliación.
 - **Sin campo de correlación.** El traslado no lleva un campo con el `request_uuid`. Si SAP no responde, no hay forma de saber si se creó: queda pendiente, la conciliación lo dice y nunca se reenvía solo, para no mover el stock dos veces. Alguien lo revisa en SAP.
 
 ## 4. Campo de correlación (importante)
@@ -176,6 +176,6 @@ De `ProductionOrders` se usan: `AbsoluteEntry` (DocEntry), `DocumentNumber`, `Pr
 
 - **Correr `sap:check` y un recibo de prueba contra el SAP DEV.** Los nombres de objetos y campos son los estándar de Service Layer y los del JSON que compartieron, pero no se han validado contra su versión.
 - **Crear el campo `U_TRZ_UUID`** en la cabecera del recibo de producción, o definir otro. Sin él, un recibo que quede sin respuesta de SAP no se puede conciliar solo.
-- **Probar el traslado contra el SAP DEV.** El cuerpo es el del JSON que compartieron. Las estibas cuyo traslado falló cuando no estaba conectado se reintentan con "Reintentar traslado" en su detalle.
+- **Probar el traslado contra el SAP DEV.** El cuerpo es el del JSON que compartieron. Los traslados que SAP rechace se reintentan con "Reintentar envío" en el detalle de la estiba.
 - **Campo de correlación del traslado.** Si se quiere conciliar solo un traslado que quedó sin respuesta, hace falta un campo de usuario en la cabecera de `StockTransfers` (tabla OWTR), como `U_TRZ_UUID` en el recibo.
 - **Decimales**: las cantidades viajan como número JSON. Con cantidades de hasta 15 dígitos significativos no hay pérdida.

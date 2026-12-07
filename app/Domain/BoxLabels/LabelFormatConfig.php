@@ -91,7 +91,7 @@ final class LabelFormatConfig
             // Logo Tecnoal
             'logo_show' => true,
             'logo_x' => 535,
-            'logo_y' => 430,
+            'logo_y' => 450,
             // Código Caja (centrado debajo de Tecnoal)
             'box_code_font_h' => 28,
             'box_code_font_w' => 22,

@@ -129,4 +129,25 @@ class ReceiptsPageTest extends TestCase
         // The document does exist in SAP: refused.
         $this->assertSame(SapDocumentStatus::PendingReconciliation, $receipt->refresh()->status);
     }
+
+    public function test_a_receipt_sap_refused_is_retried_from_the_page_with_what_was_corrected(): void
+    {
+        $this->sap()->queueReceiptScenarios(FakeScenario::Reject);
+        [$receipt] = $this->requestReceipts($this->admin, $this->labeledPallets(['L-1']));
+
+        Livewire::actingAs($this->admin)->test('pages::receipts.index')
+            ->assertSee('No se creó en SAP')
+            ->assertSee('Reintentar envío')
+            ->call('askRetry', $receipt->id)
+            ->call('retry')->assertHasErrors(['correction' => 'required'])
+            ->set('correction', 'Se corrigió el lote en SAP')->call('retry')->assertHasNoErrors();
+
+        $this->assertSame(SapDocumentStatus::Failed, $receipt->refresh()->status);
+        $retry = ProductionReceipt::query()->where('retry_of_id', $receipt->id)->sole();
+        $this->assertSame(SapDocumentStatus::Confirmed, $retry->status);
+
+        $viewer = $this->userWithRole(Role::Viewer);
+        $viewer->givePermissionTo('receipts.request');
+        Livewire::actingAs($viewer)->test('pages::receipts.index')->call('askRetry', $receipt->id)->assertForbidden();
+    }
 }

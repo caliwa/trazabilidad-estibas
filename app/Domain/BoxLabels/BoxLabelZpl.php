@@ -18,7 +18,6 @@ use Carbon\CarbonImmutable;
  *   │ VENCE: 10/2028           │    QR    │  │
  *   │ CAJA : 24 UNIDADES       │ (Grande) │  │
  *   │                          └──────────┘  │
- *   │                       Caja 33128293-0001│
  *   │  ║│║│║ ITF-14 ║│║│║     ┌────────────┐ │
  *   │   (01)17701008628660    │Tecnoal Logo│ │
  *   │                         └────────────┘ │
@@ -121,12 +120,7 @@ final class BoxLabelZpl
 
         // Logo Tecnoal
         if ($cfg['logo_show'] ?? true) {
-            $lines[] = '^FO'.($cfg['logo_x'] ?? 535).','.($cfg['logo_y'] ?? 430).self::LOGO_TECNOAL.'^FS';
-        }
-
-        // Código de caja legible DEBAJO de Tecnoal (centrado bajo el logo y alineado con el texto del EAN-14)
-        if ($payload->boxCode !== null) {
-            $lines[] = '^FO'.($cfg['box_code_x'] ?? 500).','.($cfg['box_code_y'] ?? 560).'^FB'.($cfg['box_code_w'] ?? 260).',1,0,C^A0N,'.($cfg['box_code_font_h'] ?? 28).','.($cfg['box_code_font_w'] ?? 22).'^FDCaja '.$f($payload->boxCode).'^FS';
+            $lines[] = '^FO'.($cfg['logo_x'] ?? 535).','.($cfg['logo_y'] ?? 450).self::LOGO_TECNOAL.'^FS';
         }
 
         // Código de barras EAN-14 a la izquierda abajo (ITF-14 / ^B2 sin altura en ^BY para no contaminar otros campos)

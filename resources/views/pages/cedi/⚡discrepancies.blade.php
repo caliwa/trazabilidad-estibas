@@ -150,7 +150,8 @@ new #[Title('Discrepancias')] class extends Component {
                 <flux:badge :color="match ($case->status) { DiscrepancyStatus::Open => 'red', DiscrepancyStatus::InReview => 'amber', DiscrepancyStatus::Resolved => 'green' }">{{ $case->status->label() }}</flux:badge>
             </div>
 
-            <table class="mt-3 w-full text-sm">
+            <div class="mt-3 overflow-x-auto">
+            <table class="w-full min-w-[32rem] text-sm [&_td]:pe-3 [&_th]:pe-3">
                 <thead class="text-left text-xs text-zinc-500"><tr><th class="py-1">Conteo</th><th>Operario</th><th>Fecha</th><th class="text-end">Contado</th><th class="text-end">Sistema</th><th class="ps-6">Resultado</th></tr></thead>
                 <tbody>
                     @foreach ($this->attempts($case->pallet_id) as $a)
@@ -158,7 +159,7 @@ new #[Title('Discrepancias')] class extends Component {
                             <td class="py-1">{{ $a->attempt }}@if ($a->reaudit_of_id) (reauditoría)@endif</td>
                             <td>{{ $a->operator->name }}</td>
                             <td class="tabular-nums">{{ $a->started_at->timezone(config('app.timezone'))->format('d/m/Y H:i') }}</td>
-                            <td class="text-end tabular-nums">
+                            <td class="whitespace-nowrap text-end tabular-nums">
                                 @if ($a->tries->count() > 1)<span title="Número de cada oportunidad">{{ $a->tries->pluck('counted_boxes')->implode(' · ') }}</span>@else{{ $a->counted_boxes ?? $a->tries->first()?->counted_boxes ?? '—' }}@endif
                             </td>
                             <td class="text-end tabular-nums">{{ $a->expected_boxes ?? '—' }}</td>
@@ -167,6 +168,7 @@ new #[Title('Discrepancias')] class extends Component {
                     @endforeach
                 </tbody>
             </table>
+            </div>
 
             @if ($case->status === DiscrepancyStatus::Resolved)
                 <flux:text class="mt-3 text-sm">Resuelta por {{ $case->resolver?->name }} el {{ $case->resolved_at?->timezone(config('app.timezone'))->format('d/m/Y H:i') }}: {{ $case->resolution_action }}. {{ $case->resolution_notes }}</flux:text>

@@ -12,6 +12,7 @@ use App\Domain\Transfers\Actions\RequestInventoryTransfers;
 use App\Enums\Role;
 use App\Models\InventoryTransfer;
 use App\Models\Pallet;
+use App\Models\ProductionOrder;
 use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
@@ -29,10 +30,10 @@ trait BuildsTransfers
      * @param  list<string>  $lots
      * @return Collection<int, Pallet>
      */
-    protected function receivedPallets(array $lots, string $unitsPerBox = '12'): Collection
+    protected function receivedPallets(array $lots, string $unitsPerBox = '12', ?ProductionOrder $order = null): Collection
     {
         $receiver = User::factory()->create()->assignRole(Role::TraceabilityAdmin->value);
-        $pallets = $this->labeledPallets($lots, $unitsPerBox);
+        $pallets = $this->labeledPallets($lots, $unitsPerBox, $order);
         $this->requestReceipts($receiver, $pallets);
 
         return $pallets->map(fn (Pallet $p) => $p->refresh());

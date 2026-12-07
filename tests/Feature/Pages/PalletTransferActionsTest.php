@@ -40,14 +40,18 @@ class PalletTransferActionsTest extends TestCase
         $this->actingAs($this->admin)->get(route('pallets.index'))->assertOk()->assertDontSee('Traslados 04 → 05');
     }
 
-    public function test_a_rejected_transfer_is_retried_from_the_pallet(): void
+    public function test_a_rejected_transfer_is_retried_from_the_pallet_after_saying_what_was_corrected(): void
     {
         $this->sap()->queueTransferScenarios(FakeScenario::Reject);
         [$pallet] = $this->auditedPallets(['L-1'])->all();
 
         Livewire::actingAs($this->admin)->test('pages::pallets.show', ['pallet' => $pallet])
-            ->assertSee('La transferencia 04 → 05 falló en SAP.')
-            ->call('retryTransfer')
+            ->assertSee('pendiente por conciliar: no se creó en SAP.')
+            ->assertSee('SAP lo rechazó')
+            ->call('retryPendingTransfer')->assertHasErrors(['correction' => 'required'])
+            ->set('correction', 'Se corrigió el lote en SAP')
+            ->call('retryPendingTransfer')
+            ->assertHasNoErrors()
             ->assertSee('Trasladado a 05');
 
         $this->assertSame(TransferStatus::Confirmed, $pallet->refresh()->transfer_status);
@@ -79,9 +83,10 @@ class PalletTransferActionsTest extends TestCase
         $viewer = $this->userWithRole(Role::Viewer);
 
         Livewire::actingAs($viewer)->test('pages::pallets.show', ['pallet' => $pallet])
-            ->assertDontSee('Solicitar transferencia')
-            ->call('retryTransfer')->assertForbidden();
+            ->assertDontSee('Reintentar envío')
+            ->set('correction', 'x')
+            ->call('retryPendingTransfer')->assertForbidden();
 
-        $this->assertSame(TransferStatus::Failed, $pallet->refresh()->transfer_status);
+        $this->assertSame(TransferStatus::PendingReconciliation, $pallet->refresh()->transfer_status);
     }
 }

@@ -20,6 +20,9 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property CarbonImmutable|null $receipts_unlocked_at
  * @property int|null $receipts_unlocked_by
  * @property string|null $receipts_unlock_reason
+ * @property CarbonImmutable|null $transfers_unlocked_at
+ * @property int|null $transfers_unlocked_by
+ * @property string|null $transfers_unlock_reason
  */
 class ProductionOrder extends Model
 {
@@ -45,6 +48,7 @@ class ProductionOrder extends Model
             'current_box_run' => 'integer',
             'last_box_labels_at' => 'datetime',
             'receipts_unlocked_at' => 'datetime',
+            'transfers_unlocked_at' => 'datetime',
         ];
     }
 

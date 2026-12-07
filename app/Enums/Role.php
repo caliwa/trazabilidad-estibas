@@ -65,7 +65,7 @@ enum Role: string
             self::ProductionSupervisor => [
                 Permission::DashboardKpis,
                 Permission::CloseReasonsManage,
-                Permission::OrdersUnlockReceipts,
+                Permission::OrdersUnlockTransfers,
                 Permission::BoxLabelsPrint,
                 Permission::BoxLabelsChangeLot,
                 Permission::DiscrepanciesResolve,

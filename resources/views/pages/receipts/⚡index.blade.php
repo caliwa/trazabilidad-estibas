@@ -1,18 +1,17 @@
 <?php
 
+use App\Domain\Integration\Actions\RetrySapDocument;
 use App\Domain\Integration\ConversionFactors;
 use App\Domain\Integration\Enums\SapDocumentStatus;
 use App\Domain\Pallets\Enums\PhysicalStatus;
 use App\Domain\Receipts\Actions\RequestProductionReceipts;
 use App\Domain\Receipts\Enums\ReceiptStatus;
 use App\Domain\Receipts\Exceptions\ReceiptRuleViolation;
-use App\Domain\Receipts\ReceiptLimit;
 use App\Domain\Receipts\ProductionReceiptLifecycle;
 use App\Domain\Shared\Origin;
 use App\Domain\Shared\TraceContext;
 use App\Enums\Permission;
 use App\Integrations\Sap\Dto\Quantity;
-use App\Support\Quantities;
 use App\Jobs\ReconcileProductionReceipt;
 use App\Models\Pallet;
 use App\Models\ProductionOrder;
@@ -54,6 +53,12 @@ new #[Title('Recibos de producción')] class extends Component {
 
     public string $failReason = '';
 
+    /** Pending receipt about to be retried, and what was corrected. */
+    #[Locked]
+    public ?int $retryingId = null;
+
+    public string $correction = '';
+
     public function updatedOrderId(): void
     {
         $this->selected = [];
@@ -78,19 +83,6 @@ new #[Title('Recibos de producción')] class extends Component {
             ->withCount(['pallets as eligible_count' => $eligible])
             ->orderBy('ref')
             ->get();
-    }
-
-    /**
-     * Where the chosen order stands against the receipt limit.
-     *
-     * @return array{limit: int, planned_micro: int|null, committed_micro: int, percent: int|null, reached: bool, unlocked: bool, blocked: bool}|null
-     */
-    #[Computed]
-    public function limit(): ?array
-    {
-        $order = $this->orderId === null ? null : ProductionOrder::query()->find($this->orderId);
-
-        return $order === null ? null : app(ReceiptLimit::class)->status($order);
     }
 
     /**
@@ -150,8 +142,6 @@ new #[Title('Recibos de producción')] class extends Component {
 
     public function request(RequestProductionReceipts $request): void
     {
-        $orderRef = $this->orderId === null ? '' : (string) ProductionOrder::query()->whereKey($this->orderId)->value('ref');
-
         try {
             $created = $request->handle(Auth::user(), $this->selected, $this->documents === 'per_pallet', $this->context());
         } catch (ReceiptRuleViolation $e) {
@@ -162,12 +152,7 @@ new #[Title('Recibos de producción')] class extends Component {
 
         $this->waitForSap(count($created) === 1 ? 'Recibo de producción enviado a SAP' : count($created).' recibos de producción enviados a SAP', array_map(fn ($r) => ['type' => 'receipt', 'id' => $r->id], $created));
         $this->selected = [];
-        unset($this->eligible, $this->orders, $this->receipts, $this->limit);
-
-        // This receipt took the order to its limit: say it now, while the person is here.
-        if ($this->limit !== null && $this->limit['blocked']) {
-            Flux::toast(variant: 'warning', heading: "La OF {$orderRef} llegó al {$this->limit['limit']} %", text: 'Hay que realizar el cierre de la OF en SAP. No acepta más recibos hasta que el supervisor la habilite.', duration: 0);
-        }
+        unset($this->eligible, $this->orders, $this->receipts);
 
         // Every pallet of the order was requested: it leaves the list, so it is no longer the chosen one.
         if ($this->eligible->isEmpty()) {
@@ -192,6 +177,35 @@ new #[Title('Recibos de producción')] class extends Component {
         $this->failReason = '';
         $this->resetValidation();
         Flux::modal('fail-receipt')->show();
+    }
+
+    public function askRetry(int $receiptId): void
+    {
+        abort_unless(Auth::user()?->can(Permission::ReceiptsReconcile->value), 403);
+
+        $this->retryingId = $receiptId;
+        $this->correction = '';
+        $this->resetValidation();
+        Flux::modal('retry-receipt')->show();
+    }
+
+    public function retry(RetrySapDocument $retry): void
+    {
+        abort_unless(Auth::user()?->can(Permission::ReceiptsReconcile->value), 403);
+        $this->validate(['correction' => ['required', 'string', 'max:300']], attributes: ['correction' => 'qué se corrigió']);
+
+        try {
+            $created = $retry->receipt(Auth::user(), (int) $this->retryingId, $this->correction, $this->context());
+        } catch (\DomainException $e) {
+            Flux::toast(variant: 'danger', text: $e->getMessage());
+
+            return;
+        }
+
+        $this->reset('retryingId', 'correction');
+        Flux::modal('retry-receipt')->close();
+        $this->waitForSap('Reintento del recibo de producción', array_map(fn ($r) => ['type' => 'receipt', 'id' => $r->id], $created));
+        unset($this->receipts, $this->eligible, $this->orders);
     }
 
     public function fail(ProductionReceiptLifecycle $lifecycle): void
@@ -229,22 +243,6 @@ new #[Title('Recibos de producción')] class extends Component {
                     <flux:select.option :value="$order->id">{{ $order->ref }} · {{ $order->item->code }} {{ $order->item->description }} ({{ $order->eligible_count }})</flux:select.option>
                 @endforeach
             </flux:select>
-
-            @if ($this->limit !== null && $this->limit['planned_micro'] !== null)
-                @php
-                    $lim = $this->limit;
-                @endphp
-                @if ($lim['blocked'])
-                    <flux:callout variant="danger" icon="lock-closed" data-receipt-limit="blocked">
-                        <flux:callout.heading>La OF llegó al {{ $lim['limit'] }} % de lo planificado: hay que cerrarla en SAP</flux:callout.heading>
-                        <flux:callout.text>Lleva {{ $lim['percent'] }} % recibido o en trámite ({{ Quantities::format($lim['committed_micro']) }} de {{ Quantities::format($lim['planned_micro']) }}). No acepta más recibos. Si producción debe continuar, el supervisor de producción la habilita en el Tablero de OF.</flux:callout.text>
-                    </flux:callout>
-                @elseif ($lim['unlocked'])
-                    <flux:callout variant="secondary" icon="lock-open" data-receipt-limit="unlocked">Recibos habilitados por el supervisor después de llegar al límite. Lleva {{ $lim['percent'] }} % de lo planificado.</flux:callout>
-                @else
-                    <flux:text class="text-sm" data-receipt-limit="ok">Lleva {{ $lim['percent'] }} % de lo planificado recibido o en trámite. Al llegar al {{ $lim['limit'] }} % la OF deja de aceptar recibos y hay que cerrarla en SAP.</flux:text>
-                @endif
-            @endif
 
             @if ($orderId !== null)
                 @if ($this->eligible->isEmpty())
@@ -286,7 +284,7 @@ new #[Title('Recibos de producción')] class extends Component {
             </flux:radio.group>
 
             <flux:button variant="primary" icon="paper-airplane" wire:click="request" wire:loading.attr="disabled" wire:target="request"
-                wire:confirm="¿Solicitar el recibo en SAP para las estibas seleccionadas?" :disabled="$selected === [] || ($this->limit['blocked'] ?? false)">
+                wire:confirm="¿Solicitar el recibo en SAP para las estibas seleccionadas?" :disabled="$selected === []">
                 Solicitar recibo
             </flux:button>
         </div>
@@ -319,6 +317,9 @@ new #[Title('Recibos de producción')] class extends Component {
                             <flux:table.cell class="tabular-nums">{{ $receipt->sap_doc_num ?? '—' }}</flux:table.cell>
                             <flux:table.cell class="max-w-72 whitespace-normal text-xs text-zinc-500">
                                 {{ $receipt->last_error_message }}
+                                @if ($receipt->retry_of_id)<div>Reintento del recibo #{{ $receipt->retry_of_id }}</div>@endif
+                                @if ($receipt->status === SapDocumentStatus::PendingReconciliation && ($receipt->reconciliation['not_created'] ?? false) === true)<div class="font-medium text-amber-700 dark:text-amber-400">No se creó en SAP. Corrige la novedad y usa Reintentar envío. Mientras tanto la OF no genera otros documentos en SAP.</div>@endif
+                                @if ($receipt->status === SapDocumentStatus::PendingReconciliation && ($receipt->reconciliation['last_result'] ?? null) === 'no_existe')<div class="font-medium text-amber-700 dark:text-amber-400">SAP confirmó que no existe. Corrige la novedad y usa Reintentar envío.</div>@endif
                                 @if (($receipt->reconciliation['last_result'] ?? null) === 'consulta_fallida' && isset($receipt->reconciliation['last_error']))<div>Última conciliación: {{ $receipt->reconciliation['last_error'] }}</div>@endif
                                 @if (($receipt->reconciliation['mismatch'] ?? false) === true)<div class="font-medium text-red-600">El documento en SAP no coincide: revisar a mano.</div>@endif
                             </flux:table.cell>
@@ -327,6 +328,9 @@ new #[Title('Recibos de producción')] class extends Component {
                                     @can('receipts.reconcile')
                                         <div class="flex justify-end gap-1">
                                             <flux:button size="sm" icon="arrow-path" wire:click="reconcile({{ $receipt->id }})">Conciliar</flux:button>
+                                            @if (($receipt->reconciliation['mismatch'] ?? false) !== true)
+                                                <flux:button size="sm" variant="primary" icon="arrow-uturn-right" wire:click="askRetry({{ $receipt->id }})">Reintentar envío</flux:button>
+                                            @endif
                                             <flux:button size="sm" variant="ghost" icon="x-circle" wire:click="askFail({{ $receipt->id }})">Marcar fallido</flux:button>
                                         </div>
                                     @endcan
@@ -338,6 +342,18 @@ new #[Title('Recibos de producción')] class extends Component {
             </flux:table>
         @endif
     </div>
+
+    <flux:modal name="retry-receipt" class="w-full max-w-md">
+        <form wire:submit="retry" class="flex flex-col gap-4">
+            <flux:heading size="lg">Reintentar envío{{ $retryingId ? ' · recibo #'.$retryingId : '' }}</flux:heading>
+            <flux:text>Solo se reintenta si SAP comprobó que no creó el documento. Se arma un recibo nuevo con los datos actuales y pasa por todas las validaciones; si alguna falla, la novedad sigue abierta. El recibo anterior queda cerrado con su error y esta nota.</flux:text>
+            <flux:textarea wire:model="correction" label="Qué se corrigió" rows="3" maxlength="300" required />
+            <div class="flex justify-end gap-2">
+                <flux:modal.close><flux:button variant="filled">Cancelar</flux:button></flux:modal.close>
+                <flux:button type="submit" variant="primary" wire:loading.attr="disabled" wire:target="retry">Reintentar envío</flux:button>
+            </div>
+        </form>
+    </flux:modal>
 
     <flux:modal name="fail-receipt" class="w-full max-w-md">
         <form wire:submit="fail" class="flex flex-col gap-4">

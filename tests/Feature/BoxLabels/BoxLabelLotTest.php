@@ -65,9 +65,14 @@ class BoxLabelLotTest extends TestCase
                 return $this->test->zebraAnswer();
             }
 
-            public function getPrinterStatus(string $ip, int $port = 9100, float $timeout = 1.5): array
+            public function getPrinterStatus(string $ip, int $port = 9100, float $timeout = 1.0, bool $fast = false): array
             {
                 return ['online' => true, 'status_label' => 'Lista'];
+            }
+
+            public function queryOdometer(string $ip, int $port = 9100, float $timeout = 1.5, int $attempts = 2): ?int
+            {
+                return null;
             }
         });
     }
@@ -209,7 +214,11 @@ class BoxLabelLotTest extends TestCase
         $page->assertSet('lotCode', '');
 
         // The supervisor's lot goes to print; the default lot stays editable until it is printed.
-        $page->call('printBatchDirect')->assertSee('1 vez');
+        $page->call('printBatchDirect');
+        while ($page->get('isPrinting')) {
+            $page->call('processActivePrintJob');
+        }
+        $page->assertSee('1 vez');
         $this->assertSame('33128-R2', BoxLabelPrint::query()->sole()->lot_code);
         $page->assertSee('Vacío usa 33128293');
 

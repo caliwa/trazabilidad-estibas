@@ -710,10 +710,10 @@ new #[Title('Etiquetas de caja')] class extends Component {
 
     public function requestGenerate(): void
     {
-        $this->executeGenerate(restartSequence: true);
+        $this->executeGenerate(restartSequence: false);
     }
 
-    public function executeGenerate(bool $restartSequence = true): void
+    public function executeGenerate(bool $restartSequence = false): void
     {
         $this->validate([
             'labels' => ['required', 'integer', 'min:1', 'max:3000'],
@@ -770,7 +770,7 @@ new #[Title('Etiquetas de caja')] class extends Component {
         Flux::toast(variant: 'success', text: "{$batch->labels} etiquetas generadas ({$rangeInfo}). Lista para imprimir en Zebra.");
     }
 
-    public function generate(bool $restartSequence = true): void
+    public function generate(bool $restartSequence = false): void
     {
         $this->executeGenerate($restartSequence);
     }
@@ -948,15 +948,14 @@ new #[Title('Etiquetas de caja')] class extends Component {
                     </dd>
                     <dt class="text-zinc-500">Etiquetas generadas</dt>
                     <dd class="font-medium tabular-nums">{{ $printed }}</dd>
-                    <dt class="text-zinc-500">Numeración de cajas</dt>
-                    <dd class="font-medium tabular-nums">
-                        @if ($lastSeq > 0)
-                            <span class="font-mono text-emerald-600 dark:text-emerald-400 font-semibold">Reinicia desde #0001</span>
-                            <span class="text-xs text-zinc-500">(tanda previa hasta #{{ $lastSeq }}, tokens QR únicos)</span>
-                        @else
-                            <span class="text-zinc-500">Inicia desde #0001 (tokens QR únicos)</span>
-                        @endif
-                    </dd>
+                    @if ($this->lot())
+                        @php($lastInLot = (int) BoxLabel::query()->where('production_order_id', $order->id)->where('lot_code', $this->lot())->max('sequence'))
+                        <dt class="text-zinc-500">Numeración de cajas</dt>
+                        <dd class="font-medium" data-next-box>
+                            Sigue en <span class="font-mono">#{{ str_pad((string) ($lastInLot + 1), 4, '0', STR_PAD_LEFT) }}</span>
+                            <span class="text-xs font-normal text-zinc-500">{{ $lastInLot === 0 ? '(lote '.$this->lot().' nuevo: empieza en 1)' : '(lote '.$this->lot().' llega hasta #'.str_pad((string) $lastInLot, 4, '0', STR_PAD_LEFT).')' }}</span>
+                        </dd>
+                    @endif
                     <dt class="text-zinc-500">Sugeridas por la OF</dt>
                     <dd class="font-medium tabular-nums">{{ $max ?? '—' }} <span class="text-xs font-normal text-zinc-500">(se puede generar más)</span></dd>
                 </dl>
@@ -1158,6 +1157,8 @@ new #[Title('Etiquetas de caja')] class extends Component {
         @if ($order->boxLabelBatches->isNotEmpty())
             @php($prints = BoxLabelPrint::query()->where('production_order_id', $order->id)->selectRaw('box_label_batch_id, count(*) as n')->groupBy('box_label_batch_id')->pluck('n', 'box_label_batch_id')->map(fn ($n) => (int) $n)->all())
             @php($printerLock = $this->getActivePrinterLock())
+            {{-- Box numbers of each batch: they continue the lot's sequence across batches. --}}
+            @php($ranges = BoxLabel::query()->where('production_order_id', $order->id)->groupBy('box_label_batch_id')->selectRaw('box_label_batch_id, min(sequence) as first, max(sequence) as last')->get()->keyBy('box_label_batch_id'))
             <div>
                 @if ($printerLock)
                     <div class="mb-4 flex items-center justify-between rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
@@ -1171,7 +1172,7 @@ new #[Title('Etiquetas de caja')] class extends Component {
                     </div>
                 @endif
                 <flux:heading size="lg" level="2" class="mb-1">Etiquetas generadas para esta orden</flux:heading>
-                <flux:text class="mb-3 text-sm">Cada tanda se imprime una sola vez. ¿Faltan cajas por etiquetar? Usa <strong>Generar etiquetas</strong>: reinicia desde #0001 y cada caja recibe un token QR único.</flux:text>
+                <flux:text class="mb-3 text-sm">Cada tanda se imprime una sola vez. ¿Faltan cajas por etiquetar? Usa <strong>Generar etiquetas</strong>: con el mismo lote el consecutivo sigue (por ejemplo #0601 en adelante); un lote nuevo empieza en #0001. Cada caja recibe un QR nuevo.</flux:text>
                 <flux:table>
                     <flux:table.columns>
                         <flux:table.column>Generadas</flux:table.column>
@@ -1189,8 +1190,9 @@ new #[Title('Etiquetas de caja')] class extends Component {
                             <flux:table.row :key="$b->id">
                                 <flux:table.cell class="whitespace-nowrap text-xs tabular-nums">{{ $b->generated_at->timezone($tz)->format('d/m/Y H:i') }}</flux:table.cell>
                                 <flux:table.cell class="font-mono">{{ $b->lot_code }}</flux:table.cell>
-                                <flux:table.cell class="whitespace-nowrap font-mono text-xs">
-                                    #{{ $b->first_sequence }} - #{{ $b->last_sequence }}
+                                @php($range = $ranges->get($b->id))
+                                <flux:table.cell class="whitespace-nowrap font-mono text-sm" data-batch-range>
+                                    {{ $range ? '#'.str_pad((string) $range->first, 4, '0', STR_PAD_LEFT).' – #'.str_pad((string) $range->last, 4, '0', STR_PAD_LEFT) : '#'.$b->first_sequence.' - #'.$b->last_sequence }}
                                     @if ($b->is_reset)
                                         <flux:badge color="amber" size="sm" class="ml-1">Reinicio (C{{ $b->run_number }})</flux:badge>
                                     @endif
@@ -1213,7 +1215,7 @@ new #[Title('Etiquetas de caja')] class extends Component {
                                         </div>
                                     @elseif (($prints[$b->id] ?? 0) > 0 || ($job && $job->status === 'completed'))
                                         <flux:badge color="emerald" size="sm" icon="check">
-                                            {{ ($prints[$b->id] ?? 0) > 1 ? $prints[$b->id].' veces' : 'Impresa' }}
+                                            {{ ($prints[$b->id] ?? 0) === 1 ? '1 vez' : (($prints[$b->id] ?? 0) > 1 ? $prints[$b->id].' veces' : 'Impresa') }}
                                         </flux:badge>
                                     @else
                                         <span class="text-xs text-zinc-400">Sin imprimir</span>
