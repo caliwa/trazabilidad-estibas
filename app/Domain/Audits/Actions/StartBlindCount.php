@@ -12,6 +12,7 @@ use App\Domain\Receipts\Enums\ReceiptStatus;
 use App\Domain\Shared\TraceContext;
 use App\Domain\Shared\TraceEventType;
 use App\Domain\Transfers\Enums\TransferStatus;
+use App\Domain\Transfers\TransferLimit;
 use App\Enums\Permission;
 use App\Models\DiscrepancyCase;
 use App\Models\Pallet;
@@ -24,7 +25,8 @@ use Illuminate\Support\Facades\Gate;
 /**
  * Scanned QR → a blind count in progress. The server checks everything
  * (receipt confirmed in SAP, not transferred, not approved, nobody else
- * counting, no discrepancy waiting) and returns identity only.
+ * counting, no discrepancy waiting, the order not stopped at its transfer
+ * limit) and returns identity only.
  *
  * A pallet with a discrepancy can be counted again only after a
  * supervisor enabled a reaudit (case EN_REVISION). Anyone who counts can
@@ -32,7 +34,7 @@ use Illuminate\Support\Facades\Gate;
  */
 class StartBlindCount
 {
-    public function __construct(private readonly TraceLogger $trace) {}
+    public function __construct(private readonly TraceLogger $trace, private readonly TransferLimit $limit) {}
 
     public function handle(User $user, string $scannedQr, TraceContext $ctx): BlindCountView
     {
@@ -71,6 +73,12 @@ class StartBlindCount
                 AuditStatus::Discrepancy => $reauditOf = $this->authorizedReaudit($pallet),
                 AuditStatus::Pending => null,
             };
+
+            // The order already has its limit in 05 and is still open: nothing more is counted until it is closed in SAP.
+            [$order, $limit] = $this->limit->lockedStatus($pallet->production_order_id);
+            if ($limit['blocked']) {
+                throw AuditRuleViolation::orderAtLimit($order->ref, $limit['limit']);
+            }
 
             $audit = new PalletAudit;
             $audit->forceFill([

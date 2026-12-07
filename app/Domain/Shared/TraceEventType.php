@@ -52,6 +52,8 @@ enum TraceEventType: string
     case ProductionOrderClosedInSap = 'production_order.closed_in_sap';
     case ProductionOrderReceiptLimitReached = 'production_order.receipt_limit_reached';
     case ProductionOrderReceiptsUnlocked = 'production_order.receipts_unlocked';
+    case ProductionOrderTransferLimitReached = 'production_order.transfer_limit_reached';
+    case ProductionOrderTransfersUnlocked = 'production_order.transfers_unlocked';
     case QualityHeld = 'quality.held';
     case QualityReleased = 'quality.released';
     case NonConformingRequested = 'quality.non_conforming_requested';
@@ -101,6 +103,8 @@ enum TraceEventType: string
             self::ProductionOrderClosedInSap => 'Orden de fabricación cerrada en SAP',
             self::ProductionOrderReceiptLimitReached => 'Orden de fabricación llegó al límite de recibos: cerrarla en SAP',
             self::ProductionOrderReceiptsUnlocked => 'Recibos habilitados de nuevo en la orden de fabricación',
+            self::ProductionOrderTransferLimitReached => 'Orden de fabricación llegó al límite de traslado a 05: cerrarla en SAP',
+            self::ProductionOrderTransfersUnlocked => 'Traslados a 05 habilitados de nuevo en la orden de fabricación',
             self::QualityHeld => 'Estiba retenida por calidad',
             self::QualityReleased => 'Estiba liberada por calidad',
             self::NonConformingRequested => 'Traslado a no conforme solicitado',

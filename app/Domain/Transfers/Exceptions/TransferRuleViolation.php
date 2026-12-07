@@ -44,6 +44,13 @@ class TransferRuleViolation extends DomainException
         return new self('No se puede marcar como fallido: SAP no ha demostrado que el documento no exista.');
     }
 
+    public static function orderAtLimit(string $ref, int $limit): self
+    {
+        $rest = $limit < 100 ? 'Para trasladar el '.(100 - $limit).' % restante' : 'Para trasladar lo que falta';
+
+        return new self("Ya se trasladó el {$limit} % de las cantidades de la OF {$ref} a la bodega 05. {$rest} hay que cerrar primero la OF en SAP. Si producción debe continuar, el supervisor de producción la habilita en el Tablero de OF.");
+    }
+
     public static function heldByQuality(string $code, string $status): self
     {
         return new self("La estiba {$code} está «{$status}»: no se traslada a 05.");

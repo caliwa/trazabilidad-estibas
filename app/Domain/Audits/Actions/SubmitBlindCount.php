@@ -12,6 +12,7 @@ use App\Domain\Shared\TraceEventType;
 use App\Domain\Shared\TraceResult;
 use App\Domain\Transfers\Actions\RequestInventoryTransfers;
 use App\Domain\Transfers\Enums\TransferStatus;
+use App\Domain\Transfers\TransferLimit;
 use App\Enums\Permission;
 use App\Models\DiscrepancyCase;
 use App\Models\Pallet;
@@ -39,7 +40,7 @@ class SubmitBlindCount
 {
     public const MAX_BOXES = 99_999;
 
-    public function __construct(private readonly TraceLogger $trace, private readonly RequestInventoryTransfers $transfers) {}
+    public function __construct(private readonly TraceLogger $trace, private readonly RequestInventoryTransfers $transfers, private readonly TransferLimit $limit) {}
 
     public function handle(User $user, int $auditId, int $counted, TraceContext $ctx): BlindCountOutcome
     {
@@ -57,6 +58,12 @@ class SubmitBlindCount
             }
 
             $pallet = Pallet::query()->lockForUpdate()->findOrFail($audit->pallet_id);
+
+            // Another pallet of the order took it to its limit while this one was being counted.
+            [$order, $limit] = $this->limit->lockedStatus($pallet->production_order_id);
+            if ($limit['blocked']) {
+                throw AuditRuleViolation::orderAtLimit($order->ref, $limit['limit']);
+            }
             $expected = $pallet->boxes_count;
             $matches = $counted === $expected;
 

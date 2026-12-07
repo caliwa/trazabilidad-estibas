@@ -30,8 +30,8 @@ enum Permission: string
     case CloseReasonsManage = 'close_reasons.manage';
     /** Production order board: progress against SAP, refresh from SAP, "ready to close" alert. */
     case OrdersView = 'orders.view';
-    /** Let an order that reached the receipt limit take production receipts again. */
-    case OrdersUnlockReceipts = 'orders.unlock_receipts';
+    /** Let an open order that reached the transfer limit count and transfer pallets to 05 again. */
+    case OrdersUnlockTransfers = 'orders.unlock_transfers';
     /** Evaluate a rejected scan event again after fixing a master. */
     case ScansReprocess = 'scans.reprocess';
     case ReceiptsRequest = 'receipts.request';

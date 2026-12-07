@@ -1,9 +1,9 @@
 <?php
 
 use App\Domain\Orders\Enums\OrderStage;
-use App\Domain\Orders\Actions\UnlockOrderReceipts;
+use App\Domain\Orders\Actions\UnlockOrderTransfers;
 use App\Domain\Orders\OrderSyncStatus;
-use App\Domain\Receipts\ReceiptLimit;
+use App\Domain\Transfers\TransferLimit;
 use App\Domain\Shared\Origin;
 use App\Domain\Shared\TraceContext;
 use App\Models\ProductionOrder;
@@ -93,21 +93,21 @@ new #[Title('Tablero de OF')] class extends Component {
         return app(OrderBoardQuery::class)->rows($this->search, $this->stage);
     }
 
-    /** Order whose receipts the supervisor is about to unlock, and why. */
+    /** Order whose transfers the supervisor is about to unlock, and why. */
     #[Locked]
     public ?int $unlockingId = null;
 
     public string $unlockReason = '';
 
     /**
-     * Each listed order against the receipt limit, keyed by order id.
+     * Each listed order against the transfer limit, keyed by order id.
      *
      * @return array<int, array{limit: int, planned_micro: int|null, committed_micro: int, percent: int|null, reached: bool, unlocked: bool, blocked: bool}>
      */
     #[Computed]
     public function limits(): array
     {
-        $limit = app(ReceiptLimit::class);
+        $limit = app(TransferLimit::class);
         $percent = $limit->percent();
         $orders = [];
         foreach ($this->rows as $row) {
@@ -125,14 +125,14 @@ new #[Title('Tablero de OF')] class extends Component {
 
     public function askUnlock(int $orderId): void
     {
-        abort_unless(Auth::user()?->can(Permission::OrdersUnlockReceipts->value), 403);
+        abort_unless(Auth::user()?->can(Permission::OrdersUnlockTransfers->value), 403);
         $this->unlockingId = ProductionOrder::query()->findOrFail($orderId)->id;
         $this->unlockReason = '';
         $this->resetValidation();
-        Flux::modal('unlock-receipts')->show();
+        Flux::modal('unlock-transfers')->show();
     }
 
-    public function unlock(UnlockOrderReceipts $unlock): void
+    public function unlock(UnlockOrderTransfers $unlock): void
     {
         $this->validate(['unlockReason' => ['required', 'string', 'max:300']], attributes: ['unlockReason' => 'motivo']);
 
@@ -146,8 +146,8 @@ new #[Title('Tablero de OF')] class extends Component {
 
         $this->reset('unlockingId', 'unlockReason');
         unset($this->limits);
-        Flux::modal('unlock-receipts')->close();
-        Flux::toast(variant: 'success', text: "Recibos habilitados de nuevo en la OF {$order->ref}.");
+        Flux::modal('unlock-transfers')->close();
+        Flux::toast(variant: 'success', text: "Traslados a 05 habilitados de nuevo en la OF {$order->ref}.");
     }
 
     /**
@@ -329,13 +329,13 @@ new #[Title('Tablero de OF')] class extends Component {
                                     $lim = $this->limits[$order->id] ?? null;
                                 @endphp
                                 @if ($lim && $lim['blocked'] && $rowStage !== OrderStage::Closed)
-                                    <div class="mt-1" data-receipt-limit="blocked"><flux:badge size="sm" color="red" icon="lock-closed">Recibos bloqueados</flux:badge></div>
-                                    <div class="mt-0.5 text-xs text-red-700 dark:text-red-400">Llegó al {{ $lim['limit'] }} %: cerrar la OF en SAP</div>
-                                    @can('orders.unlock_receipts')
-                                        <flux:button size="xs" class="mt-1" icon="lock-open" wire:click="askUnlock({{ $order->id }})">Habilitar recibos</flux:button>
+                                    <div class="mt-1" data-transfer-limit="blocked"><flux:badge size="sm" color="red" icon="lock-closed">Traslados bloqueados</flux:badge></div>
+                                    <div class="mt-0.5 text-xs text-red-700 dark:text-red-400">{{ $lim['limit'] }} % ya en 05: cerrar la OF en SAP</div>
+                                    @can('orders.unlock_transfers')
+                                        <flux:button size="xs" class="mt-1" icon="lock-open" wire:click="askUnlock({{ $order->id }})">Habilitar traslados</flux:button>
                                     @endcan
                                 @elseif ($lim && $lim['unlocked'] && $rowStage !== OrderStage::Closed)
-                                    <div class="mt-1 text-xs text-zinc-500" data-receipt-limit="unlocked">Recibos habilitados después del {{ $lim['limit'] }} %</div>
+                                    <div class="mt-1 text-xs text-zinc-500" data-transfer-limit="unlocked">Traslados habilitados después del {{ $lim['limit'] }} %</div>
                                 @endif
                             </flux:table.cell>
                         </flux:table.row>
@@ -345,18 +345,18 @@ new #[Title('Tablero de OF')] class extends Component {
         @endif
     </div>
 
-    @can('orders.unlock_receipts')
-        <flux:modal name="unlock-receipts" class="w-full max-w-md">
+    @can('orders.unlock_transfers')
+        <flux:modal name="unlock-transfers" class="w-full max-w-md">
             <form wire:submit="unlock" class="flex flex-col gap-4">
                 @php
                     $unlockOrder = $unlockingId ? ProductionOrder::query()->find($unlockingId, ['id', 'ref']) : null;
                 @endphp
-                <flux:heading size="lg">Habilitar recibos{{ $unlockOrder ? ' · OF '.$unlockOrder->ref : '' }}</flux:heading>
-                <flux:text>La OF llegó al límite de recibos y debería cerrarse en SAP. Si producción continúa con esta OF, al habilitarla vuelve a aceptar recibos hasta que se cierre en SAP. Queda registrado quién la habilitó y por qué.</flux:text>
+                <flux:heading size="lg">Habilitar traslados{{ $unlockOrder ? ' · OF '.$unlockOrder->ref : '' }}</flux:heading>
+                <flux:text>La OF llegó al límite de traslado a 05 y debería cerrarse en SAP. Si producción continúa con esta OF, al habilitarla sus estibas se pueden volver a contar y trasladar sin cerrarla. Queda registrado quién la habilitó y por qué.</flux:text>
                 <flux:input wire:model="unlockReason" label="Motivo" maxlength="300" required />
                 <div class="flex justify-end gap-2">
                     <flux:modal.close><flux:button variant="filled">Cancelar</flux:button></flux:modal.close>
-                    <flux:button type="submit" variant="primary" wire:loading.attr="disabled" wire:target="unlock">Habilitar recibos</flux:button>
+                    <flux:button type="submit" variant="primary" wire:loading.attr="disabled" wire:target="unlock">Habilitar traslados</flux:button>
                 </div>
             </form>
         </flux:modal>
