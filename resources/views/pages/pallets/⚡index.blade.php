@@ -112,7 +112,13 @@ new #[Title('Estibas')] class extends Component {
         @endforeach
     </dl>
 
-    <div class="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
+    {{-- On a phone the eleven filters fill the screen: they fold behind a button. --}}
+    @php($activeFilters = collect([$code, $order, $item, $lot, $sapDoc, $physical, $receipt, $audit, $transfer, $from, $to])->filter(fn ($v) => $v !== '')->count())
+    <div x-data="{ open: false }" class="flex flex-col gap-3">
+    <flux:button class="sm:hidden" icon="funnel" x-on:click="open = ! open">
+        <span x-text="open ? 'Ocultar filtros' : 'Filtros'">Filtros</span>@if ($activeFilters > 0) ({{ $activeFilters }} activos)@endif
+    </flux:button>
+    <div class="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6" x-bind:class="open ? '' : 'max-sm:hidden'">
         <flux:input wire:model.live.debounce.400ms="code" label="Consecutivo" clearable />
         <flux:input wire:model.live.debounce.400ms="order" label="Orden" clearable />
         <flux:input wire:model.live.debounce.400ms="item" label="Producto" placeholder="Código o descripción" clearable />
@@ -137,6 +143,7 @@ new #[Title('Estibas')] class extends Component {
         <flux:input type="date" wire:model.live="from" label="Inicio desde" />
         <flux:input type="date" wire:model.live="to" label="Inicio hasta" />
         <flux:button variant="ghost" icon="x-mark" wire:click="clearFilters">Limpiar filtros</flux:button>
+    </div>
     </div>
 
     <div wire:loading.class="opacity-60" class="transition-opacity">
@@ -166,7 +173,7 @@ new #[Title('Estibas')] class extends Component {
                         <flux:table.row :key="$pallet->id">
                             <flux:table.cell><a href="{{ route('pallets.show', $pallet) }}" wire:navigate class="font-mono font-medium hover:underline">{{ $pallet->pallet_code }}</a></flux:table.cell>
                             <flux:table.cell>{{ $pallet->production_order_ref }}</flux:table.cell>
-                            <flux:table.cell class="max-w-56 whitespace-normal"><div>{{ $pallet->item_code }}</div><div class="text-xs text-zinc-500">{{ $pallet->getAttribute('item_description') }}</div></flux:table.cell>
+                            <flux:table.cell class="min-w-44 max-w-56 whitespace-normal"><div>{{ $pallet->item_code }}</div><div class="text-xs text-zinc-500">{{ $pallet->getAttribute('item_description') }}</div></flux:table.cell>
                             <flux:table.cell>{{ $pallet->lot_code }}</flux:table.cell>
                             <flux:table.cell align="end" class="tabular-nums">{{ $pallet->boxes_count }} / {{ $pallet->standard_boxes_snapshot }}</flux:table.cell>
                             <flux:table.cell align="end" class="tabular-nums">{{ number_format($pallet->completionPercent(), 1, ',', '.') }}</flux:table.cell>

@@ -124,7 +124,15 @@ new #[Title('Motivos')] class extends Component {
         <flux:button variant="primary" icon="plus" wire:click="create">Nuevo motivo</flux:button>
     </div>
 
-    <flux:radio.group wire:model.live="list" variant="segmented" aria-label="Lista de motivos">
+    {{-- On a phone the segmented control does not fit: the same choice as a list. --}}
+    <div class="sm:hidden">
+        <flux:select wire:model.live="list" aria-label="Lista de motivos">
+            @foreach (ReasonList::cases() as $option)
+                <flux:select.option :value="$option->value">{{ 'Motivos de '.mb_strtolower($option->label()) }}</flux:select.option>
+            @endforeach
+        </flux:select>
+    </div>
+    <flux:radio.group wire:model.live="list" variant="segmented" aria-label="Lista de motivos" class="max-sm:hidden">
         @foreach (ReasonList::cases() as $option)
             <flux:radio :value="$option->value" :label="'Motivos de '.mb_strtolower($option->label())" />
         @endforeach

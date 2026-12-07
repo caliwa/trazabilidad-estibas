@@ -64,3 +64,13 @@ select:focus[data-flux-control] {
 /* \[:where(&)\]:size-4 {
     @apply size-4;
 } */
+
+/*
+ * Phones and tablets. A wide table scrolls inside its own box: the scroll
+ * area is the containing block of what is absolutely positioned in it (the
+ * hidden "Acciones" header text), which otherwise escaped and widened the
+ * whole page.
+ */
+ui-table-scroll-area {
+    position: relative;
+}

@@ -317,7 +317,7 @@ new #[Title('Tablero de OF')] class extends Component {
                                 <span class="font-mono font-semibold">{{ $order->ref }}</span>
                                 @if ($order->due_date)<div class="text-xs text-zinc-500">Fin {{ $order->due_date->format('d/m/Y') }}</div>@endif
                             </flux:table.cell>
-                            <flux:table.cell class="max-w-64 whitespace-normal"><div>{{ $order->item->code }}</div><div class="text-xs text-zinc-500">{{ $order->item->description }}</div></flux:table.cell>
+                            <flux:table.cell class="min-w-44 max-w-64 whitespace-normal"><div>{{ $order->item->code }}</div><div class="text-xs text-zinc-500">{{ $order->item->description }}</div></flux:table.cell>
                             <flux:table.cell align="end" class="whitespace-nowrap tabular-nums">
                                 {{ Quantities::format((int) $p->plannedMicro) }} <span class="text-xs text-zinc-500">{{ $order->uom_name }}</span>
                                 <div class="text-xs text-zinc-500">{{ $p->plannedBoxes() === null ? 'sin unidades por caja' : number_format($p->plannedBoxes(), 0, ',', '.').' cajas' }}</div>
