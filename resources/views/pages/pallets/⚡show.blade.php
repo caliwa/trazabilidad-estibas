@@ -239,7 +239,7 @@ new #[Title('Detalle de estiba')] class extends Component {
 
                 @if ($pallet->label_print_count > 0)
                     @can('pallets.reprint')
-                        <form wire:submit="reprint" class="mt-3 flex items-end gap-2">
+                        <form wire:submit="reprint" class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
                             <flux:input wire:model="reprintReason" label="Motivo de reimpresión" maxlength="300" class="flex-1" />
                             <flux:button type="submit" icon="printer" wire:loading.attr="disabled" wire:target="reprint">Reimprimir</flux:button>
                         </form>
@@ -282,12 +282,12 @@ new #[Title('Detalle de estiba')] class extends Component {
                             @endif
                             <div><flux:button size="sm" icon="arrow-path" wire:click="reconcileTransfer">Conciliar</flux:button></div>
                             @unless ($mismatch)
-                                <form wire:submit="retryPendingTransfer" class="flex items-end gap-2">
+                                <form wire:submit="retryPendingTransfer" class="flex flex-col gap-2 sm:flex-row sm:items-end">
                                     <flux:input wire:model="correction" label="Qué se corrigió (para reintentar el envío)" maxlength="300" class="flex-1" />
                                     <flux:button type="submit" size="sm" variant="primary" icon="arrow-uturn-right" wire:loading.attr="disabled" wire:target="retryPendingTransfer">Reintentar envío</flux:button>
                                 </form>
                             @endunless
-                            <form wire:submit="failTransfer" class="flex items-end gap-2">
+                            <form wire:submit="failTransfer" class="flex flex-col gap-2 sm:flex-row sm:items-end">
                                 <flux:input wire:model="failReason" label="Motivo para marcar fallida (solo si SAP confirma que no existe)" maxlength="300" class="flex-1" />
                                 <flux:button type="submit" size="sm" variant="danger" wire:loading.attr="disabled" wire:target="failTransfer">Marcar fallida</flux:button>
                             </form>

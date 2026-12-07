@@ -503,7 +503,7 @@ new #[Title('Producción')] class extends Component {
         </div>
         <div class="flex flex-wrap items-center gap-3">
             @if (! config('traceability.decisions.scan_ingestion_enabled'))
-                <flux:badge color="amber" icon="exclamation-triangle" size="lg">Sensor automático apagado (DP-01): usa la lectura manual</flux:badge>
+                <flux:badge color="amber" icon="exclamation-triangle" size="lg" class="!whitespace-normal">Sensor automático apagado (DP-01): usa la lectura manual</flux:badge>
             @endif
             @can('boxes.void')
                 <flux:button icon="minus-circle" wire:click="askVoid">Anular caja leída</flux:button>
