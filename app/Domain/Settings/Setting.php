@@ -8,27 +8,27 @@ namespace App\Domain\Settings;
  */
 enum Setting: string
 {
-    /** Percentage of the planned quantity at which an order stops taking production receipts. */
-    case ReceiptLimitPercent = 'receipts.order_limit_percent';
+    /** Percentage of the planned quantity in 05 at which an open order stops counting and transferring pallets. */
+    case TransferLimitPercent = 'transfers.order_limit_percent';
 
     public function default(): int
     {
         return match ($this) {
-            self::ReceiptLimitPercent => 90,
+            self::TransferLimitPercent => 90,
         };
     }
 
     public function label(): string
     {
         return match ($this) {
-            self::ReceiptLimitPercent => 'Límite de recibos por OF (% de lo planificado)',
+            self::TransferLimitPercent => 'Límite de traslado a 05 por OF (% de lo planificado)',
         };
     }
 
     public function help(): string
     {
         return match ($this) {
-            self::ReceiptLimitPercent => 'Cuando lo recibido en 04 (confirmado o en trámite en SAP) llega a este porcentaje de la cantidad planificada, la OF no acepta más recibos y hay que cerrarla en SAP. El supervisor de producción puede habilitarla de nuevo desde el Tablero de OF.',
+            self::TransferLimitPercent => 'Cuando lo trasladado a 05 (confirmado o en trámite en SAP) llega a este porcentaje de la cantidad planificada y la OF sigue abierta, sus estibas no se pueden contar ni trasladar hasta cerrar la OF en SAP. El supervisor de producción puede habilitarla desde el Tablero de OF.',
         };
     }
 
@@ -38,7 +38,7 @@ enum Setting: string
     public function rules(): array
     {
         return match ($this) {
-            self::ReceiptLimitPercent => ['required', 'integer', 'min:1', 'max:100'],
+            self::TransferLimitPercent => ['required', 'integer', 'min:1', 'max:100'],
         };
     }
 }
