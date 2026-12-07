@@ -1,5 +1,6 @@
 <?php
 
+use App\Domain\Integration\Actions\RetrySapDocument;
 use App\Domain\Integration\ConversionFactors;
 use App\Domain\Integration\Enums\SapDocumentStatus;
 use App\Domain\Pallets\Enums\PhysicalStatus;
@@ -51,6 +52,12 @@ new #[Title('Recibos de producción')] class extends Component {
     public ?int $failingId = null;
 
     public string $failReason = '';
+
+    /** Pending receipt about to be retried, and what was corrected. */
+    #[Locked]
+    public ?int $retryingId = null;
+
+    public string $correction = '';
 
     public function updatedOrderId(): void
     {
@@ -172,6 +179,35 @@ new #[Title('Recibos de producción')] class extends Component {
         Flux::modal('fail-receipt')->show();
     }
 
+    public function askRetry(int $receiptId): void
+    {
+        abort_unless(Auth::user()?->can(Permission::ReceiptsReconcile->value), 403);
+
+        $this->retryingId = $receiptId;
+        $this->correction = '';
+        $this->resetValidation();
+        Flux::modal('retry-receipt')->show();
+    }
+
+    public function retry(RetrySapDocument $retry): void
+    {
+        abort_unless(Auth::user()?->can(Permission::ReceiptsReconcile->value), 403);
+        $this->validate(['correction' => ['required', 'string', 'max:300']], attributes: ['correction' => 'qué se corrigió']);
+
+        try {
+            $created = $retry->receipt(Auth::user(), (int) $this->retryingId, $this->correction, $this->context());
+        } catch (\DomainException $e) {
+            Flux::toast(variant: 'danger', text: $e->getMessage());
+
+            return;
+        }
+
+        $this->reset('retryingId', 'correction');
+        Flux::modal('retry-receipt')->close();
+        $this->waitForSap('Reintento del recibo de producción', array_map(fn ($r) => ['type' => 'receipt', 'id' => $r->id], $created));
+        unset($this->receipts, $this->eligible, $this->orders);
+    }
+
     public function fail(ProductionReceiptLifecycle $lifecycle): void
     {
         abort_unless(Auth::user()?->can(Permission::ReceiptsReconcile->value), 403);
@@ -281,6 +317,9 @@ new #[Title('Recibos de producción')] class extends Component {
                             <flux:table.cell class="tabular-nums">{{ $receipt->sap_doc_num ?? '—' }}</flux:table.cell>
                             <flux:table.cell class="max-w-72 whitespace-normal text-xs text-zinc-500">
                                 {{ $receipt->last_error_message }}
+                                @if ($receipt->retry_of_id)<div>Reintento del recibo #{{ $receipt->retry_of_id }}</div>@endif
+                                @if ($receipt->status === SapDocumentStatus::PendingReconciliation && ($receipt->reconciliation['not_created'] ?? false) === true)<div class="font-medium text-amber-700 dark:text-amber-400">No se creó en SAP. Corrige la novedad y usa Reintentar envío. Mientras tanto la OF no genera otros documentos en SAP.</div>@endif
+                                @if ($receipt->status === SapDocumentStatus::PendingReconciliation && ($receipt->reconciliation['last_result'] ?? null) === 'no_existe')<div class="font-medium text-amber-700 dark:text-amber-400">SAP confirmó que no existe. Corrige la novedad y usa Reintentar envío.</div>@endif
                                 @if (($receipt->reconciliation['last_result'] ?? null) === 'consulta_fallida' && isset($receipt->reconciliation['last_error']))<div>Última conciliación: {{ $receipt->reconciliation['last_error'] }}</div>@endif
                                 @if (($receipt->reconciliation['mismatch'] ?? false) === true)<div class="font-medium text-red-600">El documento en SAP no coincide: revisar a mano.</div>@endif
                             </flux:table.cell>
@@ -289,6 +328,9 @@ new #[Title('Recibos de producción')] class extends Component {
                                     @can('receipts.reconcile')
                                         <div class="flex justify-end gap-1">
                                             <flux:button size="sm" icon="arrow-path" wire:click="reconcile({{ $receipt->id }})">Conciliar</flux:button>
+                                            @if (($receipt->reconciliation['mismatch'] ?? false) !== true)
+                                                <flux:button size="sm" variant="primary" icon="arrow-uturn-right" wire:click="askRetry({{ $receipt->id }})">Reintentar envío</flux:button>
+                                            @endif
                                             <flux:button size="sm" variant="ghost" icon="x-circle" wire:click="askFail({{ $receipt->id }})">Marcar fallido</flux:button>
                                         </div>
                                     @endcan
@@ -300,6 +342,18 @@ new #[Title('Recibos de producción')] class extends Component {
             </flux:table>
         @endif
     </div>
+
+    <flux:modal name="retry-receipt" class="w-full max-w-md">
+        <form wire:submit="retry" class="flex flex-col gap-4">
+            <flux:heading size="lg">Reintentar envío{{ $retryingId ? ' · recibo #'.$retryingId : '' }}</flux:heading>
+            <flux:text>Solo se reintenta si SAP comprobó que no creó el documento. Se arma un recibo nuevo con los datos actuales y pasa por todas las validaciones; si alguna falla, la novedad sigue abierta. El recibo anterior queda cerrado con su error y esta nota.</flux:text>
+            <flux:textarea wire:model="correction" label="Qué se corrigió" rows="3" maxlength="300" required />
+            <div class="flex justify-end gap-2">
+                <flux:modal.close><flux:button variant="filled">Cancelar</flux:button></flux:modal.close>
+                <flux:button type="submit" variant="primary" wire:loading.attr="disabled" wire:target="retry">Reintentar envío</flux:button>
+            </div>
+        </form>
+    </flux:modal>
 
     <flux:modal name="fail-receipt" class="w-full max-w-md">
         <form wire:submit="fail" class="flex flex-col gap-4">

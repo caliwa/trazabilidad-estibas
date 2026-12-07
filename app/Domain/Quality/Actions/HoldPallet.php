@@ -5,6 +5,7 @@ namespace App\Domain\Quality\Actions;
 use App\Domain\Audits\Enums\AuditStatus;
 use App\Domain\Integration\Enums\PalletHold;
 use App\Domain\Integration\Enums\SapDocumentStatus;
+use App\Domain\Integration\SapNovelties;
 use App\Domain\Pallets\Enums\PhysicalStatus;
 use App\Domain\Quality\Enums\QualityHoldStatus;
 use App\Domain\Quality\Enums\QualityStatus;
@@ -40,7 +41,7 @@ use Illuminate\Support\Str;
  */
 class HoldPallet
 {
-    public function __construct(private readonly TraceLogger $trace) {}
+    public function __construct(private readonly TraceLogger $trace, private readonly SapNovelties $novelties) {}
 
     public function handle(User $user, int $palletId, string $reason, TraceContext $ctx): QualityHold
     {
@@ -60,7 +61,7 @@ class HoldPallet
             };
 
             return match ($pallet->quality_status) {
-                QualityStatus::None => $this->moveToNonConforming($user, $pallet, trim($reason), $ctx),
+                QualityStatus::None => $this->moveToNonConforming($user, $pallet, trim($reason), $ctx, null),
                 QualityStatus::Released => [$this->holdAgainInPlace($user, $pallet, trim($reason), $ctx), null],
                 default => throw QualityRuleViolation::notHoldable($pallet->pallet_code, $pallet->quality_status->label()),
             };
@@ -74,14 +75,39 @@ class HoldPallet
     }
 
     /**
+     * The corrected retry of a transfer to 11C that had a novelty, with the
+     * reason of the original hold. RetrySapDocument already authorized it,
+     * closed the old transfer and opened the transaction.
+     */
+    public function resend(User $user, int $palletId, string $reason, int $retryOf, TraceContext $ctx): InventoryTransfer
+    {
+        $pallet = Pallet::query()->lockForUpdate()->findOrFail($palletId);
+
+        if ($pallet->quality_status !== QualityStatus::None) {
+            throw QualityRuleViolation::notHoldable($pallet->pallet_code, $pallet->quality_status->label());
+        }
+
+        [, $transfer] = $this->moveToNonConforming($user, $pallet, $reason, $ctx, $retryOf);
+        SendInventoryTransfer::dispatch($transfer->id)->afterCommit();
+
+        return $transfer;
+    }
+
+    /**
      * @return array{QualityHold, InventoryTransfer}
      */
-    private function moveToNonConforming(User $user, Pallet $pallet, string $reason, TraceContext $ctx): array
+    private function moveToNonConforming(User $user, Pallet $pallet, string $reason, TraceContext $ctx, ?int $retryOf): array
     {
         $receiptLine = ProductionReceiptPallet::query()->where('pallet_id', $pallet->id)->where('hold_status', PalletHold::Confirmed)->first();
 
         if ($pallet->receipt_status !== ReceiptStatus::Confirmed || $receiptLine === null) {
             throw QualityRuleViolation::notReceived($pallet->pallet_code);
+        }
+
+        // An open novelty with SAP stops every new document of the order; only its corrected retry goes.
+        $novelty = $retryOf === null ? $this->novelties->firstFor($pallet->production_order_id) : null;
+        if ($novelty !== null) {
+            throw QualityRuleViolation::orderHasNovelty($pallet->production_order_ref, $novelty);
         }
 
         $uuid = (string) Str::uuid();
@@ -100,6 +126,7 @@ class HoldPallet
             'request_uuid' => $uuid,
             'mode' => TransferMode::Individual,
             'purpose' => TransferPurpose::NonConforming,
+            'retry_of_id' => $retryOf,
             'from_warehouse' => $from,
             'to_warehouse' => $to,
             'status' => SapDocumentStatus::Requested,

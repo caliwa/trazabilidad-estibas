@@ -106,8 +106,8 @@ class SapWaitTest extends TestCase
             ->assertSeeHtml('data-sap-wait="waiting"')
             ->assertSee('Consultando SAP');
 
-        $this->set($receipt, ['reconciliation' => json_encode(['last_checked_at' => now()->addSecond()->toIso8601String(), 'last_result' => 'no_existe_en_espera'])]);
-        $page->call('checkSapWait')->assertSeeHtml('data-sap-wait="answered"')->assertSee('Todavía no aparece en SAP');
+        $this->set($receipt, ['reconciliation' => json_encode(['last_checked_at' => now()->addSecond()->toIso8601String(), 'last_result' => 'no_existe'])]);
+        $page->call('checkSapWait')->assertSeeHtml('data-sap-wait="answered"')->assertSee('No aparece en SAP')->assertSee('Reintentar envío');
     }
 
     public function test_an_approved_blind_count_waits_for_its_transfer(): void

@@ -6,6 +6,8 @@ use App\Domain\Audits\Actions\AuthorizeReaudit;
 use App\Domain\Audits\Data\BlindCountOutcome;
 use App\Domain\Audits\Enums\AuditStatus;
 use App\Domain\Audits\Enums\CountStatus;
+use App\Domain\Audits\Exceptions\AuditRuleViolation;
+use App\Domain\Integration\Actions\RetrySapDocument;
 use App\Domain\Integration\Enums\PalletHold;
 use App\Domain\Integration\Enums\SapDocumentStatus;
 use App\Domain\Shared\TraceEventType;
@@ -58,6 +60,11 @@ class InventoryTransferFlowTest extends TestCase
     private function lifecycle(): InventoryTransferLifecycle
     {
         return app(InventoryTransferLifecycle::class);
+    }
+
+    private function retry(InventoryTransfer $transfer, string $correction = 'Novedad corregida'): InventoryTransfer
+    {
+        return app(RetrySapDocument::class)->transfer($this->admin, $transfer->id, $correction, $this->transferCtx($this->admin));
     }
 
     private function expectViolation(callable $attempt, string $message): void
@@ -202,19 +209,22 @@ class InventoryTransferFlowTest extends TestCase
         $this->assertSame(TransferStatus::Confirmed, $pallet->refresh()->transfer_status);
     }
 
-    public function test_a_transfer_proved_absent_is_resent_only_after_the_grace_period(): void
+    public function test_a_transfer_proved_absent_is_never_resent_on_its_own_and_is_retried_after_the_grace_period(): void
     {
         $this->sap()->queueTransferScenarios(FakeScenario::TimeoutWithoutCreating);
         $transfer = $this->transferOf($this->auditedPallets(['L-1'])->first());
 
         $this->lifecycle()->reconcile($transfer->id);
-        $this->assertSame(SapDocumentStatus::PendingReconciliation, $transfer->refresh()->status);
-        $this->assertSame(1, $this->sap()->transferWriteCalls());
+        $this->assertSame('no_existe', $transfer->refresh()->reconciliation['last_result']);
 
         $this->travel(config()->integer('sap.reconciliation.resend_after_minutes') + 1)->minutes();
         $this->lifecycle()->reconcile($transfer->id);
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $transfer->refresh()->status);
+        $this->assertSame(1, $this->sap()->transferWriteCalls());
 
-        $this->assertSame(SapDocumentStatus::Confirmed, $transfer->refresh()->status);
+        $retry = $this->retry($transfer);
+        $this->assertSame(SapDocumentStatus::Confirmed, $retry->refresh()->status);
+        $this->assertSame($transfer->id, $retry->retry_of_id);
         $this->assertSame(2, $this->sap()->transferWriteCalls());
         $this->assertCount(1, $this->sap()->transfers());
     }
@@ -250,28 +260,44 @@ class InventoryTransferFlowTest extends TestCase
         $this->assertSame(1, $this->sap()->transferWriteCalls());
     }
 
-    public function test_a_rejected_transfer_releases_the_pallet_and_can_be_retried(): void
+    public function test_a_rejected_transfer_stays_pending_and_holds_the_order_until_it_is_corrected_and_retried(): void
     {
         $this->sap()->queueTransferScenarios(FakeScenario::Reject);
-        [$pallet] = $this->auditedPallets(['L-1'])->all();
+        [$pallet, $other] = $this->receivedPallets(['L-1', 'L-1'])->all();
+        $this->countPallet($pallet);
 
         $first = $this->transferOf($pallet);
-        $this->assertSame(SapDocumentStatus::Failed, $first->status);
-        $this->assertSame(PalletHold::Released, InventoryTransferPallet::query()->where('inventory_transfer_id', $first->id)->sole()->hold_status);
-        $this->assertSame(TransferStatus::Failed, $pallet->refresh()->transfer_status);
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $first->status);
+        $this->assertSame('FAKE-REJECTED', $first->last_error_code);
+        $this->assertTrue($first->reconciliation['not_created']);
+        $this->assertSame(PalletHold::Active, InventoryTransferPallet::query()->where('inventory_transfer_id', $first->id)->sole()->hold_status);
+        $this->assertSame(TransferStatus::PendingReconciliation, $pallet->refresh()->transfer_status);
 
-        [$second] = $this->retryTransfers($this->admin, [$pallet]);
+        // The novelty stops the order: another pallet of it is not counted, so no other transfer goes.
+        try {
+            $this->countPallet($other);
+            $this->fail('La OF tiene una novedad abierta.');
+        } catch (AuditRuleViolation $e) {
+            $this->assertStringContainsString('novedad con SAP sin resolver', $e->getMessage());
+        }
+
+        $second = $this->retry($first, 'Se habilitó el lote en la bodega 04');
 
         $this->assertSame(SapDocumentStatus::Confirmed, $second->refresh()->status);
         $this->assertSame(TransferStatus::Confirmed, $pallet->refresh()->transfer_status);
+        $this->assertSame(SapDocumentStatus::Failed, $first->refresh()->status);
+        $this->assertStringContainsString('Se habilitó el lote en la bodega 04', (string) $first->last_error_message);
+        $this->assertSame(BlindCountOutcome::Approved, $this->countPallet($other));
     }
 
     public function test_a_person_closes_a_pending_transfer_as_failed_only_with_proof_of_absence(): void
     {
         $this->sap()->queueTransferScenarios(FakeScenario::CreateThenTimeout, FakeScenario::TimeoutWithoutCreating);
-        $pallets = $this->auditedPallets(['L-1', 'L-2']);
-        $exists = $this->transferOf($pallets[0]);
-        $absent = $this->transferOf($pallets[1]);
+        // Different orders: a pending transfer stops the rest of its own order.
+        $first = $this->auditedPallets(['L-1'])->first();
+        $second = $this->auditedPallets(['L-2'])->first();
+        $exists = $this->transferOf($first);
+        $absent = $this->transferOf($second);
         $this->travel(30)->minutes();
 
         $this->expectViolation(fn () => $this->lifecycle()->failAfterProof($exists->id, $this->transferCtx($this->admin), 'Prueba'), 'no exista');
@@ -279,7 +305,7 @@ class InventoryTransferFlowTest extends TestCase
 
         $this->assertSame(SapDocumentStatus::Failed, $absent->refresh()->status);
         $this->assertSame(SapDocumentStatus::PendingReconciliation, $exists->refresh()->status);
-        $this->assertSame(TransferStatus::Failed, $pallets[1]->refresh()->transfer_status);
+        $this->assertSame(TransferStatus::Failed, $second->refresh()->transfer_status);
     }
 
     public function test_the_sweeper_sends_a_transfer_left_hanging_to_reconciliation(): void
@@ -331,9 +357,9 @@ class InventoryTransferFlowTest extends TestCase
     public function test_only_people_with_the_permission_retry_a_transfer(): void
     {
         $this->sap()->queueTransferScenarios(FakeScenario::Reject);
-        $pallets = $this->auditedPallets(['L-1']);
+        $transfer = $this->transferOf($this->auditedPallets(['L-1'])->first());
 
         $this->expectException(AuthorizationException::class);
-        $this->retryTransfers($this->userWithRole(Role::LogisticsOperator), $pallets);
+        app(RetrySapDocument::class)->transfer($this->userWithRole(Role::LogisticsOperator), $transfer->id, 'x', $this->transferCtx($this->admin));
     }
 }

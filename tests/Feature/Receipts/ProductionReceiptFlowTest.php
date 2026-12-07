@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Receipts;
 
+use App\Domain\Integration\Actions\RetrySapDocument;
 use App\Domain\Integration\Enums\AttemptOutcome;
 use App\Domain\Integration\Enums\MasterStatus;
 use App\Domain\Integration\Enums\PalletHold;
@@ -25,6 +26,7 @@ use App\Models\ProductionReceipt;
 use App\Models\ProductionReceiptPallet;
 use App\Models\User;
 use Carbon\CarbonImmutable;
+use DomainException;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
@@ -58,6 +60,14 @@ class ProductionReceiptFlowTest extends TestCase
     private function lifecycle(): ProductionReceiptLifecycle
     {
         return app(ProductionReceiptLifecycle::class);
+    }
+
+    /**
+     * @return list<ProductionReceipt>
+     */
+    private function retry(ProductionReceipt $receipt, string $correction = 'Novedad corregida'): array
+    {
+        return app(RetrySapDocument::class)->receipt($this->admin, $receipt->id, $correction, TraceContext::forUser($this->admin, Origin::Web, (string) Str::uuid()));
     }
 
     public function test_three_pallets_in_one_receipt_group_lines_by_lot_and_confirm_with_sap_references(): void
@@ -124,19 +134,19 @@ class ProductionReceiptFlowTest extends TestCase
         $this->assertSame(0, $this->sap()->receiptWriteCalls());
     }
 
-    public function test_a_resend_after_midnight_keeps_the_admission_date(): void
+    public function test_the_retry_is_a_new_receipt_built_with_the_current_data_and_the_day_it_is_sent(): void
     {
         $this->travelTo(CarbonImmutable::parse('2026-10-21 23:55'));
-        $this->sap()->queueReceiptScenarios(FakeScenario::TimeoutWithoutCreating);
+        $this->sap()->queueReceiptScenarios(FakeScenario::Reject);
         [$receipt] = $this->requestReceipts($this->admin, $this->labeledPallets(['L-1']));
 
-        $this->travel(config()->integer('sap.reconciliation.resend_after_minutes') + 1)->minutes();
-        $this->lifecycle()->reconcile($receipt->id);
+        $this->travel(10)->minutes();
+        [$retry] = $this->retry($receipt);
 
-        $this->assertSame(SapDocumentStatus::Confirmed, $receipt->refresh()->status);
-        $this->assertSame(2, $this->sap()->receiptWriteCalls());
-        $this->assertSame('2026-10-21', $this->sap()->receipts()[0]->postingDate?->toDateString());
-        $this->assertSame('2026-10-21', $this->sap()->receipts()[0]->lines[0]->manufacturingDate?->toDateString());
+        $this->assertSame(SapDocumentStatus::Confirmed, $retry->refresh()->status);
+        $this->assertSame($receipt->id, $retry->retry_of_id);
+        $this->assertSame('2026-10-22', $this->sap()->receipts()[0]->postingDate?->toDateString());
+        $this->assertSame('2026-10-21', $receipt->payload['posting_date']);
     }
 
     public function test_a_batch_with_other_dates_in_sap_is_never_confirmed(): void
@@ -191,17 +201,23 @@ class ProductionReceiptFlowTest extends TestCase
         [$received, $held] = $this->labeledPallets(['L-1', 'L-2'])->all();
         $this->requestReceipts($this->admin, [$received]);
 
+        try {
+            $this->requestReceipts($this->admin, [$received]);
+            $this->fail('Debía rechazarse');
+        } catch (ReceiptRuleViolation $e) {
+            $this->assertStringContainsString('no se puede recibir', $e->getMessage());
+        }
+
         $this->sap()->queueReceiptScenarios(FakeScenario::TimeoutWithoutCreating);
         $this->requestReceipts($this->admin, [$held]);
         $this->assertSame(ReceiptStatus::PendingReconciliation, $held->refresh()->receipt_status);
 
-        foreach ([$received, $held] as $pallet) {
-            try {
-                $this->requestReceipts($this->admin, [$pallet]);
-                $this->fail('Debía rechazarse');
-            } catch (ReceiptRuleViolation $e) {
-                $this->assertStringContainsString('no se puede recibir', $e->getMessage());
-            }
+        // The pending one is a novelty of the order: nothing else of the order goes to SAP.
+        try {
+            $this->requestReceipts($this->admin, [$held]);
+            $this->fail('Debía rechazarse');
+        } catch (ReceiptRuleViolation $e) {
+            $this->assertStringContainsString('tiene una novedad con SAP sin resolver', $e->getMessage());
         }
 
         $this->assertSame(2, $this->sap()->receiptWriteCalls());
@@ -237,22 +253,45 @@ class ProductionReceiptFlowTest extends TestCase
         $this->assertSame(0, $this->sap()->receiptWriteCalls());
     }
 
-    public function test_a_rejected_receipt_fails_releases_the_pallets_and_they_can_be_requested_again(): void
+    public function test_a_rejected_receipt_stays_pending_with_the_sap_error_until_it_is_corrected_and_retried(): void
     {
         $this->sap()->queueReceiptScenarios(FakeScenario::Reject);
         $pallets = $this->labeledPallets(['L-1', 'L-2']);
 
         [$first] = $this->requestReceipts($this->admin, $pallets);
 
-        $this->assertSame(SapDocumentStatus::Failed, $first->refresh()->status);
+        // Pending, with SAP's error kept, the pallets still held.
+        $first->refresh();
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $first->status);
         $this->assertSame('FAKE-REJECTED', $first->last_error_code);
-        $this->assertTrue(ProductionReceiptPallet::where('production_receipt_id', $first->id)->get()->every(fn ($l) => $l->hold_status === PalletHold::Released));
-        $this->assertSame(ReceiptStatus::Failed, $pallets[0]->refresh()->receipt_status);
+        $this->assertStringStartsWith('SAP lo rechazó: ', (string) $first->last_error_message);
+        $this->assertTrue($first->reconciliation['not_created']);
+        $this->assertSame('rechazado', $first->reconciliation['last_result']);
+        $this->assertTrue(ProductionReceiptPallet::where('production_receipt_id', $first->id)->get()->every(fn ($l) => $l->hold_status === PalletHold::Active));
+        $this->assertSame(ReceiptStatus::PendingReconciliation, $pallets[0]->refresh()->receipt_status);
 
-        [$second] = $this->requestReceipts($this->admin, $pallets);
+        // Not requested again on its own, nor by a new request.
+        $this->travel(60)->minutes();
+        $this->lifecycle()->reconcile($first->id);
+        $this->assertSame(1, $this->sap()->receiptWriteCalls());
+        try {
+            $this->requestReceipts($this->admin, $pallets);
+            $this->fail('Debía rechazarse');
+        } catch (ReceiptRuleViolation $e) {
+            $this->assertStringContainsString('novedad con SAP sin resolver', $e->getMessage());
+        }
+
+        // Corrected and retried: a new receipt with the same pallets, the old one closed with the note.
+        [$second] = $this->retry($first, 'Se corrigió el lote en SAP');
 
         $this->assertSame(SapDocumentStatus::Confirmed, $second->refresh()->status);
+        $this->assertSame($first->id, $second->retry_of_id);
         $this->assertSame(ReceiptStatus::Confirmed, $pallets[1]->refresh()->receipt_status);
+        $first->refresh();
+        $this->assertSame(SapDocumentStatus::Failed, $first->status);
+        $this->assertSame('REINTENTO', $first->last_error_code);
+        $this->assertStringContainsString('Se corrigió el lote en SAP', (string) $first->last_error_message);
+        $this->assertSame(2, $this->sap()->receiptWriteCalls());
     }
 
     public function test_a_lost_answer_is_reconciled_to_the_existing_document_without_a_second_create(): void
@@ -275,21 +314,30 @@ class ProductionReceiptFlowTest extends TestCase
         $this->assertSame(ReceiptStatus::Confirmed, $pallets[0]->refresh()->receipt_status);
     }
 
-    public function test_a_document_proved_absent_is_resent_only_after_the_grace_period(): void
+    public function test_a_document_proved_absent_is_never_resent_on_its_own_and_is_retried_only_after_the_grace_period(): void
     {
         $this->sap()->queueReceiptScenarios(FakeScenario::TimeoutWithoutCreating);
         [$receipt] = $this->requestReceipts($this->admin, $this->labeledPallets(['L-1']));
 
         $this->lifecycle()->reconcile($receipt->id);
-        $this->assertSame(SapDocumentStatus::PendingReconciliation, $receipt->refresh()->status);
-        $this->assertSame('no_existe_en_espera', $receipt->reconciliation['last_result']);
-        $this->assertSame(1, $this->sap()->receiptWriteCalls());
+        $this->assertSame('no_existe', $receipt->refresh()->reconciliation['last_result']);
+
+        try {
+            $this->retry($receipt);
+            $this->fail('Dentro del tiempo de espera no se reintenta.');
+        } catch (DomainException $e) {
+            $this->assertStringContainsString('espera', $e->getMessage());
+        }
 
         $this->travel(config()->integer('sap.reconciliation.resend_after_minutes') + 1)->minutes();
-        $this->lifecycle()->reconcile($receipt->id);
+        foreach (range(1, 3) as $i) {
+            $this->lifecycle()->reconcile($receipt->id);
+        }
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $receipt->refresh()->status);
+        $this->assertSame(1, $this->sap()->receiptWriteCalls());
 
-        $this->assertSame(SapDocumentStatus::Confirmed, $receipt->refresh()->status);
-        $this->assertSame(2, $receipt->attempts);
+        [$retry] = $this->retry($receipt);
+        $this->assertSame(SapDocumentStatus::Confirmed, $retry->refresh()->status);
         $this->assertSame(2, $this->sap()->receiptWriteCalls());
         $this->assertCount(1, $this->sap()->receipts());
     }
@@ -321,20 +369,23 @@ class ProductionReceiptFlowTest extends TestCase
         $this->assertSame('SAP respondió creado pero no se pudo verificar el documento: Consulta a SAP sin respuesta (simulador).', $receipt->last_error_message);
     }
 
-    public function test_resending_stops_at_the_attempt_limit(): void
+    public function test_no_retry_while_sap_cannot_prove_the_document_does_not_exist_or_said_it_created_it(): void
     {
-        config(['sap.reconciliation.max_send_attempts' => 2]);
-        $this->sap()->queueReceiptScenarios(FakeScenario::TimeoutWithoutCreating, FakeScenario::TimeoutWithoutCreating, FakeScenario::TimeoutWithoutCreating);
-        [$receipt] = $this->requestReceipts($this->admin, $this->labeledPallets(['L-1']));
+        $this->sap()->queueReceiptScenarios(FakeScenario::TimeoutWithoutCreating);
+        [$unknown] = $this->requestReceipts($this->admin, $this->labeledPallets(['L-1']));
+        $this->travel(60)->minutes();
 
-        foreach (range(1, 3) as $i) {
-            $this->travel(20)->minutes();
-            $this->lifecycle()->reconcile($receipt->id);
+        $this->sap()->failNextLookups();
+        try {
+            $this->retry($unknown);
+            $this->fail('Sin prueba de SAP no se reintenta.');
+        } catch (DomainException $e) {
+            $this->assertStringContainsString('No se pudo comprobar en SAP', $e->getMessage());
         }
 
-        $this->assertSame(SapDocumentStatus::PendingReconciliation, $receipt->refresh()->status);
-        $this->assertSame(2, $this->sap()->receiptWriteCalls());
-        $this->assertSame('no_existe_limite_de_envios', $receipt->reconciliation['last_result']);
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $unknown->refresh()->status);
+        $this->assertSame(1, $this->sap()->receiptWriteCalls());
+        $this->assertSame(0, ProductionReceipt::query()->whereNotNull('retry_of_id')->count());
     }
 
     public function test_a_document_that_does_not_match_the_request_is_never_confirmed_nor_resent(): void
@@ -354,7 +405,42 @@ class ProductionReceiptFlowTest extends TestCase
         $this->assertTrue($receipt->reconciliation['mismatch']);
         $this->assertStringContainsString('Cantidad distinta', $receipt->reconciliation['differences'][0]);
         $this->assertNull($receipt->sap_doc_entry);
+
+        // It exists in SAP: it is resolved there, never retried from here.
+        try {
+            $this->retry($receipt);
+            $this->fail('Un documento que no coincide no se reintenta.');
+        } catch (DomainException $e) {
+            $this->assertStringContainsString('no coincide con lo pedido', $e->getMessage());
+        }
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $receipt->refresh()->status);
         $this->assertSame(1, $this->sap()->receiptWriteCalls());
+    }
+
+    public function test_a_document_queued_before_the_novelty_is_not_sent_while_the_order_has_it(): void
+    {
+        Queue::fake();
+        $order = ProductionOrder::factory()->create();
+        [$first] = $this->requestReceipts($this->admin, $this->labeledPallets(['L-1'], order: $order));
+        [$second] = $this->requestReceipts($this->admin, $this->labeledPallets(['L-2'], order: $order));
+
+        $this->sap()->queueReceiptScenarios(FakeScenario::Reject);
+        $this->lifecycle()->send($first->id);
+        $this->lifecycle()->send($second->id);
+
+        $second->refresh();
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $second->status);
+        $this->assertSame('BLOQUEADO_OF', $second->last_error_code);
+        $this->assertStringContainsString('recibo de producción #'.$first->id, (string) $second->last_error_message);
+        $this->assertTrue($second->reconciliation['not_created']);
+        $this->assertSame('bloqueado_por_novedad', $second->reconciliation['last_result']);
+        $this->assertSame(1, $this->sap()->receiptWriteCalls());
+
+        // Nothing was created for it: it can be retried right away, and the retry goes.
+        [$retry] = $this->retry($second);
+        $this->lifecycle()->send($retry->id);
+        $this->assertSame(SapDocumentStatus::Confirmed, $retry->refresh()->status);
+        $this->assertSame(2, $this->sap()->receiptWriteCalls());
     }
 
     public function test_a_send_left_hanging_by_a_dead_worker_goes_to_reconciliation_not_to_a_new_send(): void

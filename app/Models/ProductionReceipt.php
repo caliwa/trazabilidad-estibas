@@ -30,6 +30,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property array<string, mixed>|null $reconciliation
  * @property int $attempts
  * @property int $production_order_id
+ * @property int|null $retry_of_id
  */
 class ProductionReceipt extends Model
 {

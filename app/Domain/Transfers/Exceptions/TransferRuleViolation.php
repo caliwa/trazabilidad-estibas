@@ -9,6 +9,11 @@ use DomainException;
  */
 class TransferRuleViolation extends DomainException
 {
+    public static function orderHasNovelty(string $ref, string $novelty): self
+    {
+        return new self("La OF {$ref} tiene una novedad con SAP sin resolver ({$novelty}). No se crea ningún documento en SAP de esta OF hasta corregirla y reintentarla.");
+    }
+
     public static function noPallets(): self
     {
         return new self('Selecciona al menos una estiba.');

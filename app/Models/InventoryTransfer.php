@@ -35,6 +35,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property TransferPurpose $purpose
  * @property string $from_warehouse
  * @property string $to_warehouse
+ * @property int|null $retry_of_id
  */
 class InventoryTransfer extends Model
 {

@@ -29,7 +29,7 @@ Recibir en el almacén 04 las estibas etiquetadas, sin recibir nunca dos veces n
    - Si SAP ya había respondido "creado", se lee por ese DocEntry. Si no, se busca el documento por correlación.
    - Si existe y coincide, se confirma.
    - Si existe pero no coincide, queda pendiente con las diferencias anotadas para que lo vea una persona. Nunca se confirma ni se reenvía.
-   - Si SAP demuestra que no existe **y** ya pasaron `SAP_RESEND_AFTER_MINUTES` desde el último envío, se reenvía con el mismo `request_uuid`, hasta `SAP_MAX_SEND_ATTEMPTS`.
+   - Si SAP demuestra que no existe **y** ya pasaron `SAP_RESEND_AFTER_MINUTES` desde el último envío, se reenvía con el mismo `request_uuid`, hasta `SAP_MAX_SEND_ATTEMPTS`. (Ya no: desde `docs/novedades-sap.md` nada se reenvía solo, se reintenta a mano con Reintentar envío.)
    - Si no se pudo consultar, no cambia nada.
 5. **Barrido** (`sap:sweep`, cada minuto con el scheduler).
    - Vuelve a encolar las solicitudes cuyo job se perdió.

@@ -3,6 +3,7 @@
 use App\Domain\Orders\Enums\OrderStage;
 use App\Domain\Orders\Actions\UnlockOrderTransfers;
 use App\Domain\Orders\OrderSyncStatus;
+use App\Domain\Integration\SapNovelties;
 use App\Domain\Transfers\TransferLimit;
 use App\Domain\Shared\Origin;
 use App\Domain\Shared\TraceContext;
@@ -121,6 +122,17 @@ new #[Title('Tablero de OF')] class extends Component {
         }
 
         return $result;
+    }
+
+    /**
+     * Listed orders with an open novelty with SAP: no new SAP document until it is resolved.
+     *
+     * @return list<int>
+     */
+    #[Computed]
+    public function novelties(): array
+    {
+        return app(SapNovelties::class)->ordersWithNovelty($this->rows->map(fn (array $row) => $row['order']->id)->values()->all());
     }
 
     public function askUnlock(int $orderId): void
@@ -328,6 +340,10 @@ new #[Title('Tablero de OF')] class extends Component {
                                 @php
                                     $lim = $this->limits[$order->id] ?? null;
                                 @endphp
+                                @if (in_array($order->id, $this->novelties, true))
+                                    <div class="mt-1" data-sap-novelty><flux:badge size="sm" color="red" icon="exclamation-triangle">Novedad SAP sin resolver</flux:badge></div>
+                                    <div class="mt-0.5 text-xs text-red-700 dark:text-red-400">No genera documentos en SAP hasta corregirla</div>
+                                @endif
                                 @if ($lim && $lim['blocked'] && $rowStage !== OrderStage::Closed)
                                     <div class="mt-1" data-transfer-limit="blocked"><flux:badge size="sm" color="red" icon="lock-closed">Traslados bloqueados</flux:badge></div>
                                     <div class="mt-0.5 text-xs text-red-700 dark:text-red-400">{{ $lim['limit'] }} % ya en 05: cerrar la OF en SAP</div>

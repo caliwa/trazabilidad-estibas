@@ -2,12 +2,14 @@
 
 namespace Tests\Feature\Integration;
 
+use App\Domain\Integration\Actions\RetrySapDocument;
 use App\Domain\Integration\Enums\SapDocumentStatus;
 use App\Domain\Transfers\Enums\TransferStatus;
 use App\Domain\Transfers\InventoryTransferLifecycle;
 use App\Enums\Role;
 use App\Integrations\Sap\Contracts\SapGateway;
 use App\Integrations\Sap\Fake\FakeScenario;
+use App\Models\InventoryTransfer;
 use App\Models\Pallet;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -19,8 +21,8 @@ use Tests\TestCase;
 
 /**
  * The stock transfer 04 → 05 with the Service Layer connector: a transfer
- * that failed while it was not connected is retried from the pallet
- * detail, goes to StockTransfers and is confirmed with the document SAP
+ * SAP refused while it was not connected stays pending; once corrected it
+ * is retried, goes to StockTransfers and is confirmed with the document SAP
  * answers.
  */
 class ServiceLayerTransferFlowTest extends TestCase
@@ -40,12 +42,12 @@ class ServiceLayerTransferFlowTest extends TestCase
         $this->travelTo('2026-10-23 09:30');
     }
 
-    /** Received in 04 and counted, but SAP refused the transfer: it waits for a retry. */
-    private function palletWithFailedTransfer(): Pallet
+    /** Received in 04 and counted, but SAP refused the transfer: it waits pending for the retry. */
+    private function palletWithRejectedTransfer(): Pallet
     {
         $this->sap()->queueTransferScenarios(FakeScenario::Reject);
         $pallet = $this->auditedPallets(['L-1'], unitsPerBox: '24')->sole();
-        $this->assertSame(TransferStatus::Failed, $pallet->transfer_status);
+        $this->assertSame(TransferStatus::PendingReconciliation, $pallet->transfer_status);
 
         config([
             'sap.driver' => 'service_layer',
@@ -57,6 +59,11 @@ class ServiceLayerTransferFlowTest extends TestCase
         $this->app->forgetInstance(SapGateway::class);
 
         return $pallet;
+    }
+
+    private function retry(Pallet $pallet): InventoryTransfer
+    {
+        return app(RetrySapDocument::class)->transfer($this->admin, $this->transferOf($pallet)->id, 'Lote corregido en SAP', $this->transferCtx($this->admin));
     }
 
     /**
@@ -73,9 +80,9 @@ class ServiceLayerTransferFlowTest extends TestCase
         ];
     }
 
-    public function test_a_failed_transfer_retried_goes_to_stock_transfers_and_is_confirmed(): void
+    public function test_a_rejected_transfer_retried_goes_to_stock_transfers_and_is_confirmed(): void
     {
-        $pallet = $this->palletWithFailedTransfer();
+        $pallet = $this->palletWithRejectedTransfer();
         $units = $pallet->boxes_count * 24;
         Http::fake(fn (Request $r) => match (true) {
             str_ends_with($r->url(), '/Login') => Http::response(['SessionId' => 's1'], 200),
@@ -83,7 +90,7 @@ class ServiceLayerTransferFlowTest extends TestCase
             default => Http::response([], 404),
         });
 
-        [$transfer] = $this->retryTransfers($this->admin, [$pallet]);
+        $transfer = $this->retry($pallet);
 
         $transfer->refresh();
         $this->assertSame(SapDocumentStatus::Confirmed, $transfer->status, json_encode($transfer->reconciliation) ?: '');
@@ -99,14 +106,14 @@ class ServiceLayerTransferFlowTest extends TestCase
 
     public function test_a_transfer_that_sap_moved_with_another_quantity_is_never_confirmed(): void
     {
-        $pallet = $this->palletWithFailedTransfer();
+        $pallet = $this->palletWithRejectedTransfer();
         Http::fake(fn (Request $r) => match (true) {
             str_ends_with($r->url(), '/Login') => Http::response(['SessionId' => 's1'], 200),
             $r->method() === 'POST' => Http::response($this->document($pallet, 1.0), 201),
             default => Http::response([], 404),
         });
 
-        [$transfer] = $this->retryTransfers($this->admin, [$pallet]);
+        $transfer = $this->retry($pallet);
 
         $transfer->refresh();
         $this->assertSame(SapDocumentStatus::PendingReconciliation, $transfer->status);
@@ -116,13 +123,13 @@ class ServiceLayerTransferFlowTest extends TestCase
 
     public function test_a_transfer_without_an_answer_stays_pending_and_is_never_resent(): void
     {
-        $pallet = $this->palletWithFailedTransfer();
+        $pallet = $this->palletWithRejectedTransfer();
         Http::fake(fn (Request $r) => match (true) {
             str_ends_with($r->url(), '/Login') => Http::response(['SessionId' => 's1'], 200),
             default => Http::response(['error' => ['code' => -1, 'message' => ['value' => 'Internal error']]], 500),
         });
 
-        [$transfer] = $this->retryTransfers($this->admin, [$pallet]);
+        $transfer = $this->retry($pallet);
         $this->assertSame(SapDocumentStatus::PendingReconciliation, $transfer->refresh()->status);
 
         // No correlation field on the transfer: reconciling cannot prove anything, so nothing is resent.

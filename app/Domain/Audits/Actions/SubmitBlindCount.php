@@ -7,6 +7,7 @@ use App\Domain\Audits\Enums\AuditStatus;
 use App\Domain\Audits\Enums\CountStatus;
 use App\Domain\Audits\Enums\DiscrepancyStatus;
 use App\Domain\Audits\Exceptions\AuditRuleViolation;
+use App\Domain\Integration\SapNovelties;
 use App\Domain\Shared\TraceContext;
 use App\Domain\Shared\TraceEventType;
 use App\Domain\Shared\TraceResult;
@@ -40,7 +41,7 @@ class SubmitBlindCount
 {
     public const MAX_BOXES = 99_999;
 
-    public function __construct(private readonly TraceLogger $trace, private readonly RequestInventoryTransfers $transfers, private readonly TransferLimit $limit) {}
+    public function __construct(private readonly TraceLogger $trace, private readonly RequestInventoryTransfers $transfers, private readonly TransferLimit $limit, private readonly SapNovelties $novelties) {}
 
     public function handle(User $user, int $auditId, int $counted, TraceContext $ctx): BlindCountOutcome
     {
@@ -63,6 +64,11 @@ class SubmitBlindCount
             [$order, $limit] = $this->limit->lockedStatus($pallet->production_order_id);
             if ($limit['blocked']) {
                 throw AuditRuleViolation::orderAtLimit($order->ref, $limit['limit']);
+            }
+
+            // An approved count sends a transfer to SAP: not while the order has an open novelty with SAP.
+            if ($this->novelties->firstFor($order->id) !== null) {
+                throw AuditRuleViolation::orderHasNovelty($order->ref);
             }
             $expected = $pallet->boxes_count;
             $matches = $counted === $expected;
