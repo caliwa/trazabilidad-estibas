@@ -103,7 +103,10 @@ final class SapWait
         return match ($document->status) {
             SapDocumentStatus::Confirmed => ['label' => $label, 'state' => 'ok', 'message' => 'Confirmado en SAP'.($document->sap_doc_num === null ? '' : ' · Doc. '.$document->sap_doc_num)],
             SapDocumentStatus::Failed => ['label' => $label, 'state' => 'failed', 'message' => 'SAP lo rechazó: '.($document->last_error_message ?? 'sin detalle')],
-            default => ['label' => $label, 'state' => 'pending', 'message' => self::pendingMessage($document)],
+            // SAP refused it or it was never sent: red, with the reason, and it stays pending for the retry.
+            default => ($document->reconciliation['not_created'] ?? false) === true
+                ? ['label' => $label, 'state' => 'failed', 'message' => ($document->last_error_message ?? 'Sin detalle').' Queda pendiente por conciliar: corrige la novedad y usa Reintentar envío.']
+                : ['label' => $label, 'state' => 'pending', 'message' => self::pendingMessage($document)],
         };
     }
 
@@ -111,8 +114,7 @@ final class SapWait
     {
         return match ($document->reconciliation['last_result'] ?? null) {
             'consulta_fallida' => 'No se pudo consultar SAP: '.($document->reconciliation['last_error'] ?? 'sin detalle').'. Queda pendiente de conciliación.',
-            'no_existe_en_espera' => 'Todavía no aparece en SAP. Queda pendiente de conciliación y se reenvía pasado el tiempo de espera.',
-            'no_existe_limite_de_envios' => 'No aparece en SAP y se agotaron los envíos. Revisa y márcalo como fallido si corresponde.',
+            'no_existe', 'no_existe_en_espera', 'no_existe_limite_de_envios' => 'No aparece en SAP. Queda pendiente por conciliar: corrige la novedad y usa Reintentar envío.',
             default => 'SAP no confirmó la respuesta. Queda pendiente de conciliación: usa Conciliar.',
         };
     }

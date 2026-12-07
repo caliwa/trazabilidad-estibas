@@ -315,6 +315,20 @@ class OrderBoardTest extends TestCase
             ->assertSee('GELATINA OLIMPICA')->assertDontSee('GELATINA MERCALDAS');
     }
 
+    public function test_an_order_with_a_sap_novelty_says_it_on_the_board(): void
+    {
+        $this->sync();
+        $this->sap()->queueReceiptScenarios(FakeScenario::Reject);
+        $this->receive($this->order('33128'), 'L-1');
+        $this->receive($this->order('33134'), 'L-2');
+
+        Livewire::actingAs($this->admin)->test('pages::orders.index')
+            ->assertSeeInOrder(['33128', 'Novedad SAP sin resolver'])
+            ->assertSeeHtml('No genera documentos en SAP hasta corregirla')
+            ->set('search', '33134')
+            ->assertDontSee('Novedad SAP sin resolver');
+    }
+
     public function test_orders_whose_boxes_are_being_read_come_first(): void
     {
         $this->sync();

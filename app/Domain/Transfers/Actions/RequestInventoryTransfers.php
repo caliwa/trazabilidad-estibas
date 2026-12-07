@@ -6,6 +6,7 @@ use App\Domain\Audits\Enums\AuditStatus;
 use App\Domain\Audits\Enums\CountStatus;
 use App\Domain\Integration\Enums\PalletHold;
 use App\Domain\Integration\Enums\SapDocumentStatus;
+use App\Domain\Integration\SapNovelties;
 use App\Domain\Quality\Enums\QualityStatus;
 use App\Domain\Receipts\Enums\ReceiptStatus;
 use App\Domain\Shared\TraceContext;
@@ -51,14 +52,15 @@ use Illuminate\Support\Str;
  */
 class RequestInventoryTransfers
 {
-    public function __construct(private readonly TraceLogger $trace, private readonly TransferLimit $limit) {}
+    public function __construct(private readonly TraceLogger $trace, private readonly TransferLimit $limit, private readonly SapNovelties $novelties) {}
 
     /**
      * @param  list<int>  $palletIds
      * @param  bool  $automatic  part of an approved blind count; a manual retry needs transfers.reconcile
+     * @param  int|null  $retryOf  the pending transfer this one retries (RetrySapDocument already closed it)
      * @return list<InventoryTransfer>
      */
-    public function handle(User $user, array $palletIds, TraceContext $ctx, bool $automatic = false): array
+    public function handle(User $user, array $palletIds, TraceContext $ctx, bool $automatic = false, ?int $retryOf = null): array
     {
         if (! $automatic) {
             Gate::forUser($user)->authorize(Permission::TransfersReconcile->value);
@@ -70,7 +72,7 @@ class RequestInventoryTransfers
             throw TransferRuleViolation::noPallets();
         }
 
-        $transfers = DB::transaction(function () use ($user, $palletIds, $ctx): array {
+        $transfers = DB::transaction(function () use ($user, $palletIds, $ctx, $retryOf): array {
             // Fixed order so overlapping requests never deadlock.
             $pallets = Pallet::query()->whereKey($palletIds)->orderBy('id')->lockForUpdate()->get();
 
@@ -109,6 +111,12 @@ class RequestInventoryTransfers
             $created = [];
             foreach ($pallets as $pallet) {
                 $order = $orders[$pallet->production_order_id];
+                // An open novelty with SAP stops every new document of the order; only its corrected retry goes.
+                $novelty = $retryOf === null ? $this->novelties->firstFor($order->id) : null;
+                if ($novelty !== null) {
+                    throw TransferRuleViolation::orderHasNovelty($order->ref, $novelty);
+                }
+
                 $before = $this->limit->status($order);
 
                 // The transfer that crosses the limit goes; after it, none until the order is closed in SAP.
@@ -116,7 +124,7 @@ class RequestInventoryTransfers
                     throw TransferRuleViolation::orderAtLimit($order->ref, $before['limit']);
                 }
 
-                $created[] = $this->create($user, $pallet, $sources[$pallet->id], $ctx);
+                $created[] = $this->create($user, $pallet, $sources[$pallet->id], $ctx, $retryOf);
 
                 $after = $this->limit->status($order);
                 if ($after['blocked'] && ! $before['reached']) {
@@ -157,7 +165,7 @@ class RequestInventoryTransfers
     /**
      * @param  array{ProductionReceiptPallet, PalletAudit}  $source
      */
-    private function create(User $user, Pallet $pallet, array $source, TraceContext $ctx): InventoryTransfer
+    private function create(User $user, Pallet $pallet, array $source, TraceContext $ctx, ?int $retryOf): InventoryTransfer
     {
         [$receiptLine, $audit] = $source;
         $uuid = (string) Str::uuid();
@@ -181,6 +189,7 @@ class RequestInventoryTransfers
         $transfer->forceFill([
             'request_uuid' => $uuid,
             'mode' => TransferMode::Individual,
+            'retry_of_id' => $retryOf,
             'from_warehouse' => $from,
             'to_warehouse' => $to,
             'status' => SapDocumentStatus::Requested,

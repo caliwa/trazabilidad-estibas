@@ -36,15 +36,23 @@ use Throwable;
  *
  *  - send(): SOLICITADO → ENVIANDO is committed before the call, so a
  *    worker that dies mid-call leaves ENVIANDO behind, never a silent retry.
+ *  - Before the call: while the document's order has another open novelty
+ *    with SAP (SapNovelties), nothing is sent; the document stays pending,
+ *    with that reason. Only the retry of a corrected novelty goes.
  *  - Created answer: the document SAP answered (or, if that answer could not
  *    be read, the one read back by its DocEntry) is compared line by line;
- *    only a match confirms. Rejected: failed, pallets released. Anything
- *    else: PENDIENTE_CONCILIACION.
+ *    only a match confirms. Rejected: PENDIENTE_CONCILIACION with SAP's
+ *    error, pallets still held, nothing created. Anything else:
+ *    PENDIENTE_CONCILIACION.
  *  - reconcile(): when SAP already said it created the document, reads it
  *    by that DocEntry; otherwise looks it up by correlation. Found and
- *    matching: confirm. Found and different: stays pending for a person. Proved absent
- *    and older than the grace period: resend, up to the limit. Lookup
- *    failed: nothing changes.
+ *    matching: confirm. Found and different: stays pending for a person.
+ *    Proved absent: stays pending. Lookup failed: nothing changes. It never
+ *    sends again on its own.
+ *  - A pending document goes to SAP again only through a person's retry
+ *    (Actions\RetrySapDocument), after the novelty was corrected and only
+ *    when SAP proved nothing was created: the old document is closed with
+ *    the note and a new one is built and validated from the current data.
  *
  * Subclasses only say which tables, SAP calls and pallet dimension apply.
  */
@@ -54,6 +62,7 @@ abstract class SapDocumentLifecycle
         protected readonly SapGateway $sap,
         protected readonly AttemptRecorder $attempts,
         protected readonly TraceLogger $trace,
+        protected readonly SapNovelties $novelties,
     ) {}
 
     /**
@@ -101,6 +110,18 @@ abstract class SapDocumentLifecycle
                 return null;
             }
 
+            // Another novelty of the same order is open: nothing goes to SAP until it is resolved.
+            $orderId = $this->orderIdOf($document);
+            $novelty = $document->retry_of_id === null && $orderId !== null ? $this->novelties->firstFor($orderId, $document) : null;
+            if ($novelty !== null) {
+                // The schema wants a date once it leaves SOLICITADO; attempts stays as is: SAP was never called.
+                $document->forceFill(['status' => SapDocumentStatus::Sending, 'sent_at' => now()])->save();
+                $this->toPending($document, "No se envió a SAP: la OF tiene una novedad sin resolver ({$novelty}).", 'BLOQUEADO_OF');
+                $this->note($document, ['not_created' => true, 'last_result' => 'bloqueado_por_novedad', 'last_checked_at' => now()->toIso8601String()]);
+
+                return null;
+            }
+
             $this->markSending($document);
 
             return $document;
@@ -116,6 +137,13 @@ abstract class SapDocumentLifecycle
         $document = $this->documents()->find($documentId);
 
         if ($document === null || $document->status !== SapDocumentStatus::PendingReconciliation) {
+            return;
+        }
+
+        // SAP refused it or it was never sent: nothing to look for, it waits for the retry.
+        if ($this->notCreated($document)) {
+            $this->note($document, ['last_checked_at' => now()->toIso8601String()]);
+
             return;
         }
 
@@ -147,32 +175,86 @@ abstract class SapDocumentLifecycle
             return;
         }
 
+        // Proved absent: it is never sent again on its own. A person corrects the novelty and retries.
+        $this->note($document, ['last_checked_at' => now()->toIso8601String(), 'last_result' => 'no_existe']);
+    }
+
+    /**
+     * Whether a pending document can go to SAP again: only when SAP proved
+     * nothing was created. Asks SAP when the document's own history does not
+     * prove it. Called before RetrySapDocument opens its transaction.
+     *
+     * @return string|null why it cannot be retried, or null when it can
+     */
+    public function retryRefusal(int $documentId): ?string
+    {
+        $document = $this->documents()->find($documentId);
+
+        if ($document === null || $document->status !== SapDocumentStatus::PendingReconciliation) {
+            return 'El documento no está pendiente por conciliar.';
+        }
+
+        if (($document->reconciliation['mismatch'] ?? false) === true) {
+            return 'El documento ya existe en SAP y no coincide con lo pedido: se resuelve en SAP, no se reenvía.';
+        }
+
+        if ($this->notCreated($document)) {
+            return null;
+        }
+
+        if ($this->createdDocEntry($document) !== null) {
+            return 'SAP respondió que lo creó: no se reenvía. Usa Conciliar.';
+        }
+
         $sentAt = $document->sent_at ?? $document->requested_at;
-        $graceOver = $sentAt->lessThanOrEqualTo(now()->subMinutes(config()->integer('sap.reconciliation.resend_after_minutes')));
-        $canRetry = $document->attempts < config()->integer('sap.reconciliation.max_send_attempts');
-
-        if (! $graceOver || ! $canRetry) {
-            $this->note($document, ['last_checked_at' => now()->toIso8601String(), 'last_result' => $canRetry ? 'no_existe_en_espera' : 'no_existe_limite_de_envios']);
-
-            return;
+        $minutes = config()->integer('sap.reconciliation.resend_after_minutes');
+        if ($sentAt->greaterThan(now()->subMinutes($minutes))) {
+            return "Se envió hace menos de {$minutes} minutos: espera y vuelve a conciliar antes de reintentar.";
         }
 
-        // Proved absent after the grace period: resending is safe.
-        $resend = DB::transaction(function () use ($document): ProductionReceipt|InventoryTransfer|null {
-            $locked = $this->documents()->lockForUpdate()->find($document->id);
-
-            if ($locked === null || $locked->status !== SapDocumentStatus::PendingReconciliation) {
-                return null;
-            }
-
-            $this->markSending($locked);
-
-            return $locked;
-        });
-
-        if ($resend !== null) {
-            $this->callSap($resend);
+        try {
+            $found = $this->find($document->request_uuid);
+        } catch (SapLookupFailed $e) {
+            return 'No se pudo comprobar en SAP que el documento no exista: '.$e->getMessage();
         }
+
+        return $found === null ? null : 'El documento ya existe en SAP: usa Conciliar.';
+    }
+
+    /**
+     * Closes a pending document so its corrected retry can be created, inside
+     * the caller's transaction. The closed document keeps its error and the
+     * note of what was corrected; its pallets are released for the new one.
+     */
+    public function closeForRetry(int $documentId, TraceContext $ctx, string $note): ProductionReceipt|InventoryTransfer
+    {
+        $document = $this->documents()->lockForUpdate()->findOrFail($documentId);
+
+        if ($document->status !== SapDocumentStatus::PendingReconciliation) {
+            throw new \DomainException('El documento ya no está pendiente por conciliar.');
+        }
+
+        $this->toFailed($document, 'REINTENTO', "Se reintenta tras corregir la novedad: {$note}", $ctx);
+
+        return $document;
+    }
+
+    /** SAP refused the document or it was never sent: SAP has nothing of it. */
+    private function notCreated(ProductionReceipt|InventoryTransfer $document): bool
+    {
+        return ($document->reconciliation['not_created'] ?? false) === true;
+    }
+
+    /** The order the document's pallets belong to. */
+    private function orderIdOf(ProductionReceipt|InventoryTransfer $document): ?int
+    {
+        if ($document instanceof ProductionReceipt) {
+            return $document->production_order_id;
+        }
+
+        $orderId = Pallet::query()->whereKey($this->linesOf($document)->pluck('pallet_id'))->value('production_order_id');
+
+        return $orderId === null ? null : (int) $orderId;
     }
 
     /**
@@ -204,16 +286,19 @@ abstract class SapDocumentLifecycle
             return false;
         }
 
-        try {
-            $absent = $this->find($document->request_uuid) === null;
-        } catch (SapLookupFailed) {
-            $absent = false;
-        }
+        // SAP refused it or it was never sent: that is the proof.
+        if (! $this->notCreated($document)) {
+            try {
+                $absent = $this->find($document->request_uuid) === null;
+            } catch (SapLookupFailed) {
+                $absent = false;
+            }
 
-        $sentAt = $document->sent_at ?? $document->requested_at;
+            $sentAt = $document->sent_at ?? $document->requested_at;
 
-        if (! $absent || $sentAt->greaterThan(now()->subMinutes(config()->integer('sap.reconciliation.resend_after_minutes')))) {
-            return false;
+            if (! $absent || $sentAt->greaterThan(now()->subMinutes(config()->integer('sap.reconciliation.resend_after_minutes')))) {
+                return false;
+            }
         }
 
         DB::transaction(function () use ($documentId, $ctx, $reason): void {
@@ -242,7 +327,12 @@ abstract class SapDocumentLifecycle
 
         match ($result->outcome) {
             WriteOutcome::Created => $this->afterCreated($document, $result),
-            WriteOutcome::Rejected => DB::transaction(fn () => $this->toFailed($this->lock($document), (string) $result->errorCode, (string) $result->errorMessage, $this->systemContext($document))),
+            // SAP refused it: nothing was created. It stays pending, pallets held, until the novelty is corrected and retried.
+            WriteOutcome::Rejected => DB::transaction(function () use ($document, $result): void {
+                $locked = $this->lock($document);
+                $this->toPending($locked, 'SAP lo rechazó: '.$result->errorMessage, (string) $result->errorCode);
+                $this->note($locked, ['not_created' => true, 'last_result' => 'rechazado', 'last_checked_at' => now()->toIso8601String()]);
+            }),
             WriteOutcome::Uncertain => DB::transaction(fn () => $this->toPending($this->lock($document), (string) $result->errorMessage)),
         };
     }
@@ -333,9 +423,9 @@ abstract class SapDocumentLifecycle
         }
     }
 
-    private function toPending(ProductionReceipt|InventoryTransfer $document, string $why): void
+    private function toPending(ProductionReceipt|InventoryTransfer $document, string $why, string $code = 'INCIERTO'): void
     {
-        $document->forceFill(['status' => SapDocumentStatus::PendingReconciliation, 'last_error_code' => 'INCIERTO', 'last_error_message' => mb_substr($why, 0, 500)])->save();
+        $document->forceFill(['status' => SapDocumentStatus::PendingReconciliation, 'last_error_code' => mb_substr($code, 0, 60), 'last_error_message' => mb_substr($why, 0, 500)])->save();
         $this->setPallets($document, DocumentPhase::Pending);
 
         $this->trace->record($this->systemContext($document), $this->traceEvent(DocumentPhase::Pending), $document,

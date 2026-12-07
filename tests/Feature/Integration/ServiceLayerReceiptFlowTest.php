@@ -307,7 +307,7 @@ class ServiceLayerReceiptFlowTest extends TestCase
         $this->assertNull($item->refresh()->boxes_per_pallet);
     }
 
-    public function test_sap_rejecting_the_receipt_fails_it_and_frees_the_pallet(): void
+    public function test_sap_rejecting_the_receipt_leaves_it_pending_with_the_error_and_the_pallet_held(): void
     {
         $pallet = $this->pallet();
         Http::fake([
@@ -318,8 +318,9 @@ class ServiceLayerReceiptFlowTest extends TestCase
         [$receipt] = $this->requestReceipts($this->admin, [$pallet]);
 
         $receipt->refresh();
-        $this->assertSame(SapDocumentStatus::Failed, $receipt->status);
-        $this->assertSame('Quantity exceeds planned quantity', $receipt->last_error_message);
-        $this->assertSame(ReceiptStatus::Failed, $pallet->refresh()->receipt_status);
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $receipt->status);
+        $this->assertSame('SAP lo rechazó: Quantity exceeds planned quantity', $receipt->last_error_message);
+        $this->assertTrue($receipt->reconciliation['not_created']);
+        $this->assertSame(ReceiptStatus::PendingReconciliation, $pallet->refresh()->receipt_status);
     }
 }

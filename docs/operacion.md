@@ -35,7 +35,7 @@ SELECT attempt_number, operation, outcome, latency_ms, error_code, error_message
 | El lector de cajas X no está conectado | Crítica | Un lector fijo que estuvo conectado lleva más de 3 min sin conexión | `supervisorctl status`; revisar `lector-*.log`, la red y el lector. Ver `docs/lectura-automatica.md` |
 | Cajas no contadas por el lector | Atención | Una lectura del lector fijo no sumó caja (lectura fallida, etiqueta desconocida, OF no liberada) | Bitácora del lector (`scan.rejected`). Leer esas cajas a mano |
 | Duplicados anormales | Atención | Más de 50 lecturas repetidas en 15 min | Un sensor está reenviando. No suma cajas (son idempotentes), pero indica un problema de red o de configuración del equipo |
-| Errores en llamadas a SAP | Atención | Rechazos, timeouts o consultas fallidas en la última hora | `integration_attempts.error_code`. Si es credencial o SAP caído, avisar a SAP. Los documentos quedan pendientes y se concilian solos |
+| Errores en llamadas a SAP | Atención | Rechazos, timeouts o consultas fallidas en la última hora | `integration_attempts.error_code`. Si es credencial o SAP caído, avisar a SAP. Los documentos quedan pendientes: los que SAP confirme se concilian solos, el resto espera Reintentar envío |
 | Pendientes de conciliación | Atención | Documentos que llevan más de 30 min sin saberse si existen en SAP | Ver sección 3 |
 | Documentos que no coinciden | Crítica | En SAP hay un documento con nuestra correlación pero distinto | Ver sección 3.3. Nunca se confirma solo |
 | Discrepancias abiertas | Atención | Estibas retenidas por conteo distinto | `/discrepancies`. Ver sección 4 |
@@ -44,23 +44,24 @@ SELECT attempt_number, operation, outcome, latency_ms, error_code, error_message
 
 **Espera de la respuesta de SAP en pantalla.** Al pedir recibos, al retener en calidad, al aprobar un conteo ciego, al volver a pedir una transferencia y al conciliar, la pantalla muestra "Esperando respuesta de SAP" sobre todo y no deja continuar hasta que SAP responda cada documento: verde si confirmó (con el número de documento), rojo si lo rechazó (con el motivo) y ámbar si quedó pendiente de conciliación. Se cierra con "Entendido, continuar". Si en 90 segundos no hay respuesta (SAP caído o sin worker), se desbloquea con el aviso "Sin respuesta de SAP": el documento sigue en proceso, hay que revisar su estado antes de repetir nada.
 
-Un documento queda en **PENDIENTE_CONCILIACION** cuando no se sabe si SAP lo creó: timeout, respuesta ambigua o worker caído a mitad de envío. Mientras tanto la estiba queda retenida y no se puede pedir otra vez.
+Un documento queda en **PENDIENTE_CONCILIACION** cuando SAP lo rechazó, cuando no se envió porque la OF ya tenía una novedad (`BLOQUEADO_OF`) o cuando no se sabe si SAP lo creó: timeout, respuesta ambigua o worker caído a mitad de envío. Mientras tanto la estiba queda retenida y la OF no genera ningún otro documento en SAP. Detalle en `docs/novedades-sap.md`.
 
 ### 3.1 Lo que hace el sistema solo
 
-`sap:sweep` lo consulta en SAP por su correlación cada `SAP_CHECK_EVERY_MINUTES` (5):
+`sap:sweep` lo consulta en SAP por su correlación cada `SAP_CHECK_EVERY_MINUTES` (5). Nunca lo reenvía. Los rechazados o bloqueados no se consultan: ya consta que no están en SAP.
 
 | SAP dice | Resultado |
 |---|---|
 | Existe y coincide | Se confirma con DocEntry y DocNum |
-| No existe y ya pasó el tiempo de gracia (10 min) | Se reenvía con la misma correlación, hasta 3 envíos |
-| No existe, todavía en tiempo de gracia | Espera (`no_existe_en_espera`) |
+| No existe | Queda pendiente (`no_existe`) hasta el reintento manual |
 | No se pudo consultar | No cambia nada (`consulta_fallida`) |
 | Existe pero no coincide | Se marca `mismatch` y se detiene |
 
-### 3.2 Cuando llega al límite de envíos
+### 3.2 Reintentar envío
 
-`reconciliation.last_result = no_existe_limite_de_envios`. SAP rechazó o perdió tres envíos. Revisar `integration_attempts` para entender por qué. Cuando esté claro que el documento no existe, usar **Marcar fallido** con el motivo: para recibos en `/receipts`, para transferencias en el detalle de la estiba (`/pallets/{id}`). Solo se acepta si SAP confirma en ese momento que no existe. La estiba queda libre para pedirse otra vez.
+Cuando SAP lo rechazó, no se envió por la novedad de la OF, o SAP probó que no existe: corregir la causa y usar **Reintentar envío** escribiendo qué se corrigió. Para recibos en `/receipts` (`receipts.reconcile`), para transferencias en el detalle de la estiba, `/pallets/{id}` (`transfers.reconcile`). El documento anterior pasa a FALLIDO con código `REINTENTO` y la nota, y se crea uno nuevo con los datos actuales (`retry_of_id`). Un documento sin respuesta solo se reintenta si SAP prueba que no existe y pasaron 10 minutos.
+
+**Marcar fallido** sigue disponible: solo se acepta si SAP confirma en ese momento que no existe. La estiba queda libre para pedirse otra vez.
 
 ### 3.3 Documento que no coincide
 
@@ -82,8 +83,9 @@ No hay pantalla de traslados: la transferencia se pide sola cuando el conteo cie
 
 | Situación | En el detalle de la estiba |
 |---|---|
-| SAP la rechazó (FALLIDO) | **Solicitar transferencia** la pide otra vez. Revisar antes el motivo en `integration_attempts` |
-| Pendiente de conciliación | **Conciliar** la consulta ya; **Marcar fallida** solo si SAP confirma que no existe |
+| SAP la rechazó o no se envió por la novedad de la OF | Pendiente con el error. Corregir y **Reintentar envío** con la nota de lo corregido |
+| Pendiente sin respuesta de SAP | **Conciliar** la consulta ya; **Marcar fallida** solo si SAP confirma que no existe. Sin campo de correlación no hay prueba: la OF queda bloqueada hasta resolverlo en SAP |
+| Fallida (cerrada antes de este cambio, o con Marcar fallida) | **Solicitar transferencia** la pide otra vez |
 | Auditada sin transferencia (estibas contadas antes de este cambio) | **Solicitar transferencia** |
 
 Para encontrarlas: alerta "Pendientes de conciliación" en `/operations`, o el tablero filtrado por estado de traslado.

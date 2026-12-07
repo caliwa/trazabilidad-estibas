@@ -6,6 +6,7 @@ use App\Domain\BoxLabels\LotDates;
 use App\Domain\Integration\ConversionFactors;
 use App\Domain\Integration\Enums\PalletHold;
 use App\Domain\Integration\Enums\SapDocumentStatus;
+use App\Domain\Integration\SapNovelties;
 use App\Domain\Pallets\Enums\PhysicalStatus;
 use App\Domain\Receipts\Enums\ReceiptStatus;
 use App\Domain\Receipts\Exceptions\ReceiptRuleViolation;
@@ -44,15 +45,19 @@ class RequestProductionReceipts
     public function __construct(
         private readonly ConversionFactors $factors,
         private readonly TraceLogger $trace,
+        private readonly SapNovelties $novelties,
     ) {}
 
     /**
      * @param  list<int>  $palletIds
+     * @param  int|null  $retryOf  the pending receipt this one retries (RetrySapDocument already authorized and closed it)
      * @return list<ProductionReceipt>
      */
-    public function handle(User $user, array $palletIds, bool $onePerPallet, TraceContext $ctx): array
+    public function handle(User $user, array $palletIds, bool $onePerPallet, TraceContext $ctx, ?int $retryOf = null): array
     {
-        Gate::forUser($user)->authorize(Permission::ReceiptsRequest->value);
+        if ($retryOf === null) {
+            Gate::forUser($user)->authorize(Permission::ReceiptsRequest->value);
+        }
 
         $palletIds = array_values(array_unique(array_map('intval', $palletIds)));
 
@@ -60,7 +65,7 @@ class RequestProductionReceipts
             throw ReceiptRuleViolation::noPallets();
         }
 
-        $receipts = DB::transaction(function () use ($user, $palletIds, $onePerPallet, $ctx): array {
+        $receipts = DB::transaction(function () use ($user, $palletIds, $onePerPallet, $ctx, $retryOf): array {
             // Fixed order so two requests over overlapping pallets never deadlock.
             $pallets = Pallet::query()->whereKey($palletIds)->orderBy('id')->lockForUpdate()->get();
 
@@ -79,6 +84,12 @@ class RequestProductionReceipts
                 throw ReceiptRuleViolation::orderClosed($order->ref);
             }
 
+            // An open novelty with SAP stops every new document of the order; only its corrected retry goes.
+            $novelty = $retryOf === null ? $this->novelties->firstFor($order->id) : null;
+            if ($novelty !== null) {
+                throw ReceiptRuleViolation::orderHasNovelty($order->ref, $novelty);
+            }
+
             $factors = [];
             foreach ($pallets as $pallet) {
                 if ($pallet->physical_status !== PhysicalStatus::Labeled) {
@@ -94,7 +105,7 @@ class RequestProductionReceipts
 
             $groups = $onePerPallet ? $pallets->map(fn (Pallet $p) => collect([$p]))->all() : [$pallets];
 
-            $created = array_map(fn ($group) => $this->create($user, $order, array_values($group->all()), $factors, $ctx), array_values($groups));
+            $created = array_map(fn ($group) => $this->create($user, $order, array_values($group->all()), $factors, $ctx, $retryOf), array_values($groups));
 
             return $created;
         });
@@ -110,7 +121,7 @@ class RequestProductionReceipts
      * @param  list<Pallet>  $pallets
      * @param  array<int, BoxConversionFactor>  $factors
      */
-    private function create(User $user, ProductionOrder $order, array $pallets, array $factors, TraceContext $ctx): ProductionReceipt
+    private function create(User $user, ProductionOrder $order, array $pallets, array $factors, TraceContext $ctx, ?int $retryOf): ProductionReceipt
     {
         $uuid = (string) Str::uuid();
         $warehouse = config()->string('sap.warehouses.production_receipt');
@@ -145,6 +156,7 @@ class RequestProductionReceipts
         $receipt->forceFill([
             'request_uuid' => $uuid,
             'production_order_id' => $order->id,
+            'retry_of_id' => $retryOf,
             'status' => SapDocumentStatus::Requested,
             'payload' => $payload,
             'payload_hash' => hash('sha256', (string) json_encode($payload)),

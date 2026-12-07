@@ -172,10 +172,7 @@ class DemoFlow extends Command
         $receipts->handle($people['supervisor'], $this->ids($a1), false, $this->web($people['supervisor']));
         $receipts->handle($people['supervisor'], $this->ids($b1), false, $this->web($people['supervisor']));
         $receipts->handle($people['supervisor'], $this->ids($a2), false, $this->web($people['supervisor']));
-        $this->tick(600);
-        $sap->queueReceiptScenarios(FakeScenario::CreateThenTimeout);
-        $receipts->handle($people['supervisor'], $this->ids($a3), false, $this->web($people['supervisor']));
-        $this->line("   Lote {$lotA1} agrupado, {$lotA2} y {$lotB1} confirmados; {$lotA3} queda pendiente de conciliación (respuesta perdida).");
+        $this->line("   Lote {$lotA1} agrupado, {$lotA2} y {$lotB1} confirmados.");
 
         $this->at('13:00');
         $this->components->info('4. Conteo ciego en el CEDI (lectura del QR) y transferencia de 04 a 05');
@@ -188,6 +185,12 @@ class DemoFlow extends Command
         $this->count($people['cedi2'], $b1->first(), $b1->first()->boxes_count);
         $this->line("   4 aprobadas: cada una pidió su transferencia a 05 al aprobarse. 3 confirmadas en SAP; la de {$b1->first()->pallet_code} queda pendiente (timeout sin crear).");
         $this->line("   1 discrepancia en {$p3->pallet_code} (se contó una caja menos): no se mueve.");
+
+        // After the counts: an open novelty stops every new SAP document of its order.
+        $this->tick(600);
+        $sap->queueReceiptScenarios(FakeScenario::CreateThenTimeout);
+        $receipts->handle($people['supervisor'], $this->ids($a3), false, $this->web($people['supervisor']));
+        $this->line("   El recibo del lote {$lotA3} queda pendiente por conciliar (respuesta perdida): la OF {$oats->ref} no genera otros documentos en SAP hasta resolverlo.");
 
         $this->at('14:00');
         $this->components->info('5. Una OF completa: recibos por todo lo planificado');
@@ -233,8 +236,8 @@ class DemoFlow extends Command
         $this->line("Para probar el conteo ciego a mano, {$ready->pallet_code} está recibida y sin contar.");
         $this->line('Entrar como cedi@example.com en /cedi/count y pegar lo que leería el escáner:');
         $this->line('   '.PalletQr::payload($ready));
-        $this->line('Con 10 cajas el conteo se aprueba y la transferencia de 04 a 05 sale para SAP (necesita un worker: composer dev).');
-        $this->warn('El simulador de SAP vive en memoria: al conciliar desde la pantalla los pendientes no aparecen en SAP y, pasado el tiempo de gracia, se reenvían.');
+        $this->line("Primero sale que la OF {$oats->ref} tiene una novedad con SAP: el recibo pendiente en /receipts. Al resolverla, con 10 cajas el conteo se aprueba y la transferencia de 04 a 05 sale para SAP (necesita un worker: composer dev).");
+        $this->warn('El simulador de SAP vive en memoria: al conciliar desde la pantalla los pendientes no aparecen en SAP. Pasado el tiempo de espera se usa Reintentar envío, con la nota de lo corregido.');
     }
 
     /**

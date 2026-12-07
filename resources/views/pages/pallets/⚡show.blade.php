@@ -1,5 +1,6 @@
 <?php
 
+use App\Domain\Integration\Actions\RetrySapDocument;
 use App\Domain\Integration\Enums\PalletHold;
 use App\Domain\Integration\Enums\SapDocumentStatus;
 use App\Domain\Pallets\Actions\PrintLabel;
@@ -46,6 +47,9 @@ new #[Title('Detalle de estiba')] class extends Component {
 
     public string $failReason = '';
 
+    /** What was corrected before retrying the pending transfer. */
+    public string $correction = '';
+
     public function boot(): void
     {
         abort_unless(Auth::user()?->can(Permission::PalletsView->value), 403);
@@ -78,7 +82,6 @@ new #[Title('Detalle de estiba')] class extends Component {
     public function pendingTransfer(): ?InventoryTransfer
     {
         return InventoryTransfer::query()
-            ->where('purpose', TransferPurpose::Cedi)
             ->where('status', SapDocumentStatus::PendingReconciliation)
             ->whereHas('lines', fn ($q) => $q->where('pallet_id', $this->palletId)->where('hold_status', PalletHold::Active))
             ->latest('id')
@@ -118,7 +121,29 @@ new #[Title('Detalle de estiba')] class extends Component {
         }
     }
 
-    public function failTransfer(InventoryTransferLifecycle $lifecycle): void
+    public function retryPendingTransfer(RetrySapDocument $retry): void
+    {
+        abort_unless(Auth::user()?->can(Permission::TransfersReconcile->value), 403);
+        $this->validate(['correction' => ['required', 'string', 'max:300']], attributes: ['correction' => 'qué se corrigió']);
+
+        if ($this->pendingTransfer === null) {
+            return;
+        }
+
+        try {
+            $transfer = $retry->transfer(Auth::user(), $this->pendingTransfer->id, $this->correction, $this->context());
+        } catch (\DomainException $e) {
+            Flux::toast(variant: 'danger', text: $e->getMessage());
+
+            return;
+        }
+
+        $this->reset('correction');
+        $this->waitForSap('Reintento del traslado', [['type' => 'transfer', 'id' => $transfer->id]]);
+        unset($this->pallet, $this->pendingTransfer);
+    }
+
+    public function failTransfer(): void
     {
         abort_unless(Auth::user()?->can(Permission::TransfersReconcile->value), 403);
         $this->validate(['failReason' => ['required', 'string', 'max:300']], attributes: ['failReason' => 'motivo']);
@@ -128,7 +153,7 @@ new #[Title('Detalle de estiba')] class extends Component {
         }
 
         try {
-            $lifecycle->failAfterProof($this->pendingTransfer->id, $this->context(), $this->failReason);
+            InventoryTransferLifecycle::for($this->pendingTransfer->id)->failAfterProof($this->pendingTransfer->id, $this->context(), $this->failReason);
         } catch (TransferRuleViolation $e) {
             Flux::toast(variant: 'danger', text: $e->getMessage());
 
@@ -242,11 +267,26 @@ new #[Title('Detalle de estiba')] class extends Component {
                         </div>
                     @elseif ($this->pendingTransfer !== null)
                         <div class="mt-3 flex flex-col gap-3 rounded-lg border border-amber-300 p-3 text-sm dark:border-amber-800">
-                            <div>La transferencia está pendiente de conciliación: no se sabe todavía si existe en SAP.</div>
-                            @if (($this->pendingTransfer->reconciliation['mismatch'] ?? false) === true)
+                            @php
+                                $pending = $this->pendingTransfer;
+                                $notCreated = ($pending->reconciliation['not_created'] ?? false) === true;
+                                $mismatch = ($pending->reconciliation['mismatch'] ?? false) === true;
+                            @endphp
+                            <div>
+                                {{ $pending->purpose === TransferPurpose::NonConforming ? 'El traslado a no conforme' : 'La transferencia 04 → 05' }} está pendiente por conciliar{{ $notCreated ? ': no se creó en SAP.' : ': no se sabe todavía si existe en SAP.' }}
+                                @if ($pending->last_error_message)<div class="text-xs text-zinc-500">{{ $pending->last_error_message }}</div>@endif
+                                <div class="text-xs text-zinc-500">Mientras siga abierta, la OF no genera otros documentos en SAP.</div>
+                            </div>
+                            @if ($mismatch)
                                 <div class="font-medium text-red-600">El documento en SAP no coincide con lo pedido: revisar a mano.</div>
                             @endif
                             <div><flux:button size="sm" icon="arrow-path" wire:click="reconcileTransfer">Conciliar</flux:button></div>
+                            @unless ($mismatch)
+                                <form wire:submit="retryPendingTransfer" class="flex items-end gap-2">
+                                    <flux:input wire:model="correction" label="Qué se corrigió (para reintentar el envío)" maxlength="300" class="flex-1" />
+                                    <flux:button type="submit" size="sm" variant="primary" icon="arrow-uturn-right" wire:loading.attr="disabled" wire:target="retryPendingTransfer">Reintentar envío</flux:button>
+                                </form>
+                            @endunless
                             <form wire:submit="failTransfer" class="flex items-end gap-2">
                                 <flux:input wire:model="failReason" label="Motivo para marcar fallida (solo si SAP confirma que no existe)" maxlength="300" class="flex-1" />
                                 <flux:button type="submit" size="sm" variant="danger" wire:loading.attr="disabled" wire:target="failTransfer">Marcar fallida</flux:button>

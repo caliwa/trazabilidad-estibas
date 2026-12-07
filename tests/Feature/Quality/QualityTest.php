@@ -5,6 +5,7 @@ namespace Tests\Feature\Quality;
 use App\Domain\Audits\Data\BlindCountOutcome;
 use App\Domain\Audits\Enums\AuditStatus;
 use App\Domain\Audits\Exceptions\AuditRuleViolation;
+use App\Domain\Integration\Actions\RetrySapDocument;
 use App\Domain\Integration\Enums\SapDocumentStatus;
 use App\Domain\Pallets\PalletQr;
 use App\Domain\Quality\Actions\HoldPallet;
@@ -154,21 +155,33 @@ class QualityTest extends TestCase
         $this->assertSame(1, InventoryTransfer::query()->where('purpose', TransferPurpose::NonConforming)->count());
     }
 
-    public function test_when_sap_refuses_the_transfer_nothing_moved_and_it_can_be_held_again(): void
+    public function test_when_sap_refuses_the_transfer_it_stays_pending_until_corrected_and_retried(): void
     {
-        $pallet = $this->receivedPallets(['L-1'])->sole();
+        [$pallet, $sibling] = $this->receivedPallets(['L-1', 'L-1'])->all();
         $this->sap()->queueTransferScenarios(FakeScenario::Reject);
 
         $hold = $this->hold($pallet);
 
-        $this->assertSame(QualityStatus::None, $pallet->refresh()->quality_status);
-        $hold->refresh();
-        $this->assertSame(QualityHoldStatus::Cancelled, $hold->status);
-        $this->assertStringContainsString('SAP no hizo el traslado', (string) $hold->resolution_notes);
-        $this->refused(fn () => $this->release($pallet), 'solo se libera una estiba retenida');
+        // The novelty stops the rest of the order: no other hold nor count goes to SAP.
+        $this->refused(fn () => $this->hold($sibling), 'novedad con SAP sin resolver');
+        $this->refused(fn () => $this->countPallet($sibling), 'novedad con SAP sin resolver');
+        $this->assertSame(1, InventoryTransfer::query()->where('purpose', TransferPurpose::NonConforming)->count());
 
-        $this->hold($pallet, 'Otra vez');
+        // Nothing moved in SAP, but the novelty stays open with the pallet held.
+        $this->assertSame(QualityStatus::NonConformingPending, $pallet->refresh()->quality_status);
+        $first = InventoryTransfer::query()->where('purpose', TransferPurpose::NonConforming)->sole();
+        $this->assertSame(SapDocumentStatus::PendingReconciliation, $first->status);
+        $this->assertTrue($first->reconciliation['not_created']);
+        $this->assertSame(QualityHoldStatus::Requested, $hold->refresh()->status);
+
+        $admin = $this->userWithRole(Role::TraceabilityAdmin);
+        $retry = app(RetrySapDocument::class)->transfer($admin, $first->id, 'Se creó la bodega 11C en SAP', $this->transferCtx($admin));
+
+        $this->assertSame(SapDocumentStatus::Confirmed, $retry->refresh()->status);
+        $this->assertSame($first->id, $retry->retry_of_id);
         $this->assertSame(QualityStatus::NonConforming, $pallet->refresh()->quality_status);
+        $this->assertSame(QualityHoldStatus::Cancelled, $hold->refresh()->status);
+        $this->assertSame($hold->reason, QualityHold::query()->where('inventory_transfer_id', $retry->id)->sole()->reason);
     }
 
     public function test_a_transfer_without_an_answer_is_reconciled_by_its_own_lifecycle(): void
