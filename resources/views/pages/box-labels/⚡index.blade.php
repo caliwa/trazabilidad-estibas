@@ -2,14 +2,18 @@
 
 use App\Domain\BoxLabels\Actions\ConsultProductionOrder;
 use App\Domain\BoxLabels\Actions\GenerateBoxLabels;
+use App\Domain\BoxLabels\Actions\ManagePrintJob;
 use App\Domain\BoxLabels\Actions\PrintBoxLabels;
 use App\Domain\BoxLabels\BoxLabelPayload;
 use App\Domain\BoxLabels\BoxLabelQr;
 use App\Domain\BoxLabels\BoxLabelZpl;
+use App\Domain\BoxLabels\BoxLabelZplOverride;
 use App\Domain\BoxLabels\BoxLot;
 use App\Domain\BoxLabels\BoxQr;
 use App\Domain\BoxLabels\Itf14;
+use App\Domain\BoxLabels\LabelFormatConfig;
 use App\Domain\BoxLabels\Exceptions\BoxLabelRuleViolation;
+use App\Domain\BoxLabels\Services\ZebraSessionLock;
 use App\Domain\Integration\Enums\MasterStatus;
 use App\Domain\Shared\Origin;
 use App\Domain\Shared\TraceContext;
@@ -20,6 +24,7 @@ use App\Models\BoxConversionFactor;
 use App\Models\BoxLabel;
 use App\Models\BoxLabelBatch;
 use App\Models\BoxLabelPrint;
+use App\Models\BoxLabelPrintJob;
 use App\Models\ProductionOrder;
 use App\Services\ZebraPrintService;
 use App\Support\Correlation\CorrelationId;
@@ -60,18 +65,48 @@ new #[Title('Etiquetas de caja')] class extends Component {
     #[Locked]
     public ?int $batchId = null;
 
-    public string $printerIp = '192.168.1.154';
+    public string $printerIp = '192.168.1.155';
 
     public int $printerPort = 9100;
 
+    public int $printSpeed = 6;
+
+    public ?int $activeJobId = null;
+
+    public ?int $lastToastedJobId = null;
+
+    public bool $isPrinting = false;
+
+    public ?int $resumeSequence = null;
+
     public ?array $printerStatus = null;
+
+    public bool $editingLabel = false;
+
+    public string $customItemCode = '';
+
+    public string $customItemDescription = '';
+
+    public string $customUnitsText = '';
+
+    public string $customExtraText = '';
 
     public function mount(): void
     {
         $this->productionDate = today()->toDateString();
-        $this->printerIp = (string) config('services.zebra.ip', env('ZEBRA_PRINTER_IP', '192.168.1.154'));
+        $this->printerIp = (string) config('services.zebra.ip', env('ZEBRA_PRINTER_IP', '192.168.1.155'));
         $this->printerPort = (int) config('services.zebra.port', env('ZEBRA_PRINTER_PORT', 9100));
+        $this->printSpeed = LabelFormatConfig::printSpeed();
         $this->checkPrinter();
+    }
+
+    public function setZebraSpeed(int $speed): void
+    {
+        $speed = max(2, min(14, $speed));
+        LabelFormatConfig::setPrintSpeed($speed);
+        $this->printSpeed = $speed;
+        Flux::modal('zebra-speed-modal')->close();
+        Flux::toast(variant: 'success', text: "Velocidad de impresión ajustada a {$speed} ips.");
     }
 
     public function checkPrinter(): void
@@ -80,27 +115,227 @@ new #[Title('Etiquetas de caja')] class extends Component {
         $this->printerStatus = $zebra->getPrinterStatus($this->printerIp, $this->printerPort);
     }
 
+    #[Computed]
+    public function activeJob(): ?BoxLabelPrintJob
+    {
+        return $this->activeJobId === null ? null : BoxLabelPrintJob::query()->with('batch')->find($this->activeJobId);
+    }
+
+    public function openJobMonitor(int $jobId): void
+    {
+        $this->activeJobId = $jobId;
+        $job = BoxLabelPrintJob::query()->find($jobId);
+        if ($job) {
+            $this->resumeSequence = $job->next_sequence;
+            $this->isPrinting = ($job->status === 'printing');
+        }
+        Flux::modal('zebra-print-monitor-modal')->show();
+    }
+
     public function printBatchDirect(?int $batchId = null): void
     {
         $targetBatch = $batchId !== null
             ? BoxLabelBatch::query()->find($batchId)
             : $this->batch;
 
-        if ($targetBatch === null || empty($targetBatch->zpl)) {
+        if ($targetBatch === null) {
             Flux::toast(variant: 'danger', text: 'No hay etiquetas ZPL disponibles para imprimir.');
             return;
         }
 
-        $result = app(PrintBoxLabels::class)->handle(Auth::user(), $targetBatch->id, $this->printerIp, $this->printerPort, $this->context());
-        unset($this->order);
-
-        if ($result['success']) {
-            Flux::toast(variant: 'success', text: "{$targetBatch->labels} etiquetas transmitidas a la Zebra ({$this->printerIp}).");
-        } else {
-            Flux::toast(variant: 'danger', text: $result['message']);
+        if (BoxLabelPrint::query()->where('box_label_batch_id', $targetBatch->id)->exists()) {
+            Flux::toast(variant: 'warning', text: 'Estas etiquetas ya se imprimieron y no se vuelven a imprimir.');
+            return;
         }
 
-        $this->checkPrinter();
+        if ($this->batch !== null && $targetBatch->id === $this->batch->id && $this->editingLabel && $this->batchCanEdit($targetBatch)) {
+            $this->persistLabelCustomization($targetBatch);
+            $this->editingLabel = false;
+        }
+
+        if (empty(BoxLabelZplOverride::resolveZpl($targetBatch))) {
+            Flux::toast(variant: 'danger', text: 'No hay etiquetas ZPL disponibles para imprimir.');
+            return;
+        }
+
+        // Validación de bloqueo de sesión exclusivo para la impresora Zebra
+        $lock = app(ZebraSessionLock::class)->getActiveLockForOther($this->printerIp, $this->printerPort, $this->activeJobId, session()->getId());
+        if ($lock !== null) {
+            Flux::toast(variant: 'warning', text: "La impresora está en uso por {$lock['user_name']} (Lote {$lock['lot_code']}, Trabajo #{$lock['job_id']}). No se permiten impresiones concurrentes.");
+            return;
+        }
+
+        $manageJob = app(ManagePrintJob::class);
+        $job = $manageJob->createOrGetJob(Auth::user(), $targetBatch->id, $this->printerIp, $this->printerPort);
+        $this->activeJobId = $job->id;
+        $this->resumeSequence = $job->next_sequence;
+
+        // Si ya estaba completado o sin pendientes, reiniciar desde cero para imprimir de nuevo
+        if ($job->status === 'completed' || $job->pending_labels <= 0) {
+            $job->forceFill([
+                'sent_labels' => 0,
+                'printed_labels' => 0,
+                'pending_labels' => $job->total_labels,
+                'last_printed_sequence' => 0,
+                'next_sequence' => $job->start_sequence,
+                'status' => 'printing',
+                'error_reason' => null,
+                'started_at' => now(),
+                'completed_at' => null,
+            ])->save();
+            $this->resumeSequence = $job->start_sequence;
+        } elseif ($job->status === 'paused_error') {
+            // Si estaba en pausa por error previo, reactivar a printing
+            $job->status = 'printing';
+            $job->error_reason = null;
+            $job->save();
+            $this->resumeSequence = $job->next_sequence;
+        }
+
+        // Siempre abrir el monitor interactivo y procesar de forma estrictamente granular
+        $this->isPrinting = true;
+        Flux::modal('zebra-print-monitor-modal')->show();
+
+        // Ejecutar el primer paso inmediatamente
+        $this->processActivePrintJob();
+    }
+
+    public function processActivePrintJob(): void
+    {
+        if ($this->activeJobId === null) {
+            $this->isPrinting = false;
+            return;
+        }
+
+        $job = BoxLabelPrintJob::query()->with('batch')->find($this->activeJobId);
+        if (! $job) {
+            $this->activeJobId = null;
+            $this->isPrinting = false;
+            return;
+        }
+
+        // Si el trabajo ya está completado, detener polling y mantener el modal visible para el usuario
+        if ($job->status === 'completed' || $job->pending_labels <= 0) {
+            $this->isPrinting = false;
+            return;
+        }
+
+        // Si no está en estado de impresión activa (ej: error o cancelado), detener polling
+        if ($job->status !== 'printing') {
+            $this->isPrinting = false;
+            return;
+        }
+
+        $manageJob = app(ManagePrintJob::class);
+        $result = $manageJob->processChunk($job, $this->context());
+        $freshJob = $job->fresh();
+        $this->resumeSequence = $freshJob?->next_sequence ?? $this->resumeSequence;
+
+        unset($this->order);
+
+        if (($result['status'] ?? '') === 'completed' || ($freshJob?->status ?? '') === 'completed') {
+            $this->isPrinting = false;
+            $this->checkPrinter();
+            if ($this->lastToastedJobId !== $job->id) {
+                $this->lastToastedJobId = $job->id;
+                Flux::toast(variant: 'success', text: "¡Trabajo completado! Se imprimieron {$job->total_labels} etiquetas en la Zebra.");
+            }
+            return;
+        }
+
+        if (($result['status'] ?? '') === 'paused_error' || ($freshJob?->status ?? '') === 'paused_error') {
+            $this->isPrinting = false;
+            $this->checkPrinter();
+            // El modal se queda abierto para mostrar la causa y el botón de reanudar
+        }
+    }
+
+    public function resumePrintJob(?int $jobId = null, ?int $fromSeq = null): void
+    {
+        $id = $jobId ?? $this->activeJobId;
+        if (! $id) {
+            return;
+        }
+
+        $lock = app(ZebraSessionLock::class)->getActiveLockForOther($this->printerIp, $this->printerPort, $id, session()->getId());
+        if ($lock !== null) {
+            Flux::toast(variant: 'warning', text: "La impresora está en uso por {$lock['user_name']} (Lote {$lock['lot_code']}, Trabajo #{$lock['job_id']}).");
+            return;
+        }
+
+        $job = BoxLabelPrintJob::query()->find($id);
+        if ($job) {
+            $job->printer_ip = $this->printerIp;
+            $job->printer_port = $this->printerPort;
+            $job->save();
+
+            $targetSeq = $fromSeq ?? $this->resumeSequence ?? $job->next_sequence;
+            app(ManagePrintJob::class)->resumeJob($job, (int) $targetSeq);
+            $job->refresh();
+
+            $this->activeJobId = $job->id;
+            $this->resumeSequence = $job->next_sequence;
+
+            // Intentar despausar la Zebra remotamente mediante comando ~PS
+            $zebra = app(ZebraPrintService::class);
+            $zebra->unpausePrinter($this->printerIp, $this->printerPort);
+
+            $this->isPrinting = true;
+            Flux::modal('zebra-print-monitor-modal')->show();
+            $this->processActivePrintJob();
+        }
+    }
+
+    public function pausePrintJob(?int $jobId = null): void
+    {
+        $id = $jobId ?? $this->activeJobId;
+        if (! $id) {
+            return;
+        }
+
+        $job = BoxLabelPrintJob::query()->find($id);
+        if ($job) {
+            $this->isPrinting = false;
+            app(ManagePrintJob::class)->pauseJob($job);
+            $job->refresh();
+
+            $this->activeJobId = $job->id;
+            $this->resumeSequence = $job->next_sequence;
+            $this->checkPrinter();
+            Flux::toast(variant: 'info', text: "Impresión pausada físicamente en la caja #{$job->next_sequence}.");
+        }
+    }
+
+    public function cancelPrintJob(?int $jobId = null): void
+    {
+        $id = $jobId ?? $this->activeJobId;
+        if (! $id) {
+            return;
+        }
+
+        $job = BoxLabelPrintJob::query()->find($id);
+        if ($job) {
+            $this->isPrinting = false;
+            app(ManagePrintJob::class)->cancelJob($job);
+            app(ZebraSessionLock::class)->release($this->printerIp, $this->printerPort, $job->id);
+            Flux::toast(variant: 'warning', text: "Trabajo cancelado. Quedaron {$job->pending_labels} etiquetas sin imprimir.");
+            Flux::modal('zebra-print-monitor-modal')->close();
+            $this->activeJobId = null;
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getActivePrinterLock(): ?array
+    {
+        return app(ZebraSessionLock::class)->getActiveLockForOther($this->printerIp, $this->printerPort, $this->activeJobId, session()->getId());
+    }
+
+    public function forceUnlockPrinter(): void
+    {
+        app(ZebraSessionLock::class)->forceRelease($this->printerIp, $this->printerPort);
+        Flux::toast(variant: 'info', text: 'Bloqueo exclusivo de impresora liberado manualmente.');
     }
 
     private function context(): TraceContext
@@ -111,7 +346,7 @@ new #[Title('Etiquetas de caja')] class extends Component {
     #[Computed]
     public function order(): ?ProductionOrder
     {
-        return $this->orderId === null ? null : ProductionOrder::query()->with(['item', 'boxLabelBatches.generator:id,name'])->find($this->orderId);
+        return $this->orderId === null ? null : ProductionOrder::query()->with(['item', 'boxLabelBatches.generator:id,name', 'boxLabelBatches.latestPrintJob'])->find($this->orderId);
     }
 
     #[Computed]
@@ -201,7 +436,7 @@ new #[Title('Etiquetas de caja')] class extends Component {
     public function consult(ConsultProductionOrder $consult): void
     {
         $this->validate(['docNum' => ['required', 'string', 'max:20']], attributes: ['docNum' => 'número de OF']);
-        $this->reset('orderId', 'batchId', 'labels', 'lotCode');
+        $this->reset('orderId', 'batchId', 'labels', 'lotCode', 'editingLabel', 'customItemCode', 'customItemDescription', 'customUnitsText', 'customExtraText');
         unset($this->order, $this->factor, $this->batch);
 
         try {
@@ -214,6 +449,7 @@ new #[Title('Etiquetas de caja')] class extends Component {
 
         $this->orderId = $order->id;
         $this->suggestExpiration();
+        $this->syncEditorFieldsFromCurrentState();
     }
 
     public function updatedProductionDate(): void
@@ -231,17 +467,289 @@ new #[Title('Etiquetas de caja')] class extends Component {
         }
     }
 
-    public function generate(GenerateBoxLabels $generate): void
+    private function defaultUnitsLine(string $unitsPerBox): string
+    {
+        $salesUnits = $this->order?->item === null
+            ? null
+            : BoxLabelPayload::salesUnits(
+                $this->order->item->sales_qty_per_pack_unit,
+                $this->order->item->sales_unit,
+                $this->order->item->sales_packaging_unit,
+                $unitsPerBox,
+            );
+
+        return $salesUnits ?? 'CAJA : '.$unitsPerBox.' UNIDADES';
+    }
+
+    private function syncEditorFieldsFromCurrentState(): void
+    {
+        if ($this->batch !== null) {
+            $override = BoxLabelZplOverride::get($this->batch->id);
+            $unitsDisplay = (new Quantity((string) $this->batch->units_per_box))->display();
+            $this->customItemCode = ($override['item_code'] ?? '') !== '' ? $override['item_code'] : $this->batch->item_code;
+            $this->customItemDescription = ($override['item_description'] ?? '') !== '' ? $override['item_description'] : $this->batch->item_description;
+            $this->customUnitsText = ($override['units_text'] ?? '') !== '' ? $override['units_text'] : $this->defaultUnitsLine($unitsDisplay);
+            $this->customExtraText = $override['extra_text'] ?? '';
+
+            return;
+        }
+
+        $preview = $this->preview();
+        if ($preview !== null) {
+            $this->customItemCode = $preview->itemCode;
+            $this->customItemDescription = $preview->itemDescription;
+            $this->customUnitsText = $preview->unitsText();
+            $this->customExtraText = '';
+        }
+    }
+
+    private function batchCanEdit(?BoxLabelBatch $batch): bool
+    {
+        if ($batch === null) {
+            return false;
+        }
+
+        if (BoxLabelPrint::query()->where('box_label_batch_id', $batch->id)->exists()) {
+            return false;
+        }
+
+        $job = $batch->latestPrintJob;
+        if ($job && in_array($job->status, ['printing', 'completed'], true)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    private function applyEditorOverridesToPayload(BoxLabelPayload $payload): BoxLabelPayload
+    {
+        $defaultUnitsLine = $payload->unitsText();
+        $itemCode = trim($this->customItemCode) !== '' ? trim($this->customItemCode) : $payload->itemCode;
+        $itemDescription = trim($this->customItemDescription) !== '' ? trim($this->customItemDescription) : $payload->itemDescription;
+        $unitsTrim = trim($this->customUnitsText);
+        $extraTrim = trim($this->customExtraText);
+        $unitsLabel = ($unitsTrim !== '' && $unitsTrim !== $defaultUnitsLine) ? $unitsTrim : $payload->unitsLabel;
+
+        return new BoxLabelPayload(
+            orderRef: $payload->orderRef,
+            itemCode: $itemCode,
+            itemDescription: $itemDescription,
+            unitsPerBox: $payload->unitsPerBox,
+            uomName: $payload->uomName,
+            lotCode: $payload->lotCode,
+            barcode: $payload->barcode,
+            expirationDate: $payload->expirationDate,
+            boxCode: $payload->boxCode,
+            unitsLabel: $unitsLabel,
+            extraText: $extraTrim !== '' ? $extraTrim : null,
+        );
+    }
+
+    private function persistLabelCustomization(BoxLabelBatch $batch): void
+    {
+        $unitsDisplay = (new Quantity((string) $batch->units_per_box))->display();
+        $defaultUnitsLine = $this->defaultUnitsLine($unitsDisplay);
+        $itemCode = trim($this->customItemCode) !== '' ? trim($this->customItemCode) : $batch->item_code;
+        $itemDesc = trim($this->customItemDescription) !== '' ? trim($this->customItemDescription) : $batch->item_description;
+        $unitsTrim = trim($this->customUnitsText);
+        $extraTrim = trim($this->customExtraText);
+
+        if ($itemCode === $batch->item_code
+            && $itemDesc === $batch->item_description
+            && ($unitsTrim === '' || $unitsTrim === $defaultUnitsLine)
+            && $extraTrim === '') {
+            BoxLabelZplOverride::clear($batch->id);
+
+            return;
+        }
+
+        $boxes = BoxLabel::query()
+            ->where('box_label_batch_id', $batch->id)
+            ->orderBy('sequence')
+            ->get(['code', 'qr_token'])
+            ->map(fn (BoxLabel $b): array => ['code' => $b->code, 'token' => $b->qr_token])
+            ->all();
+
+        if ($boxes === []) {
+            return;
+        }
+
+        $effectiveUnitsLabel = ($unitsTrim !== '' && $unitsTrim !== $defaultUnitsLine)
+            ? $unitsTrim
+            : ($defaultUnitsLine !== 'CAJA : '.$unitsDisplay.' UNIDADES' ? $defaultUnitsLine : null);
+
+        $payload = new BoxLabelPayload(
+            orderRef: $batch->production_order_ref,
+            itemCode: $itemCode,
+            itemDescription: $itemDesc,
+            unitsPerBox: $unitsDisplay,
+            uomName: $batch->uom_name,
+            lotCode: $batch->lot_code,
+            barcode: $batch->barcode,
+            expirationDate: $batch->expiration_date,
+            unitsLabel: $effectiveUnitsLabel,
+            extraText: $extraTrim !== '' ? $extraTrim : null,
+        );
+
+        $zpl = BoxLabelZpl::renderBoxes($payload, $batch->production_date, $boxes);
+
+        BoxLabelZplOverride::save(
+            $batch->id,
+            $itemCode,
+            $itemDesc,
+            $unitsTrim !== '' ? $unitsTrim : $defaultUnitsLine,
+            $extraTrim,
+            $zpl,
+        );
+    }
+
+    public function toggleLabelEditor(): void
+    {
+        if ($this->batch !== null && ! $this->batchCanEdit($this->batch)) {
+            Flux::toast(variant: 'warning', text: 'Esta tanda ya fue impresa o está en impresión y no puede modificarse.');
+
+            return;
+        }
+
+        if (! $this->editingLabel) {
+            if ($this->batch !== null || trim($this->customItemCode) === '' || trim($this->customItemDescription) === '') {
+                $this->syncEditorFieldsFromCurrentState();
+            }
+        }
+
+        $this->editingLabel = ! $this->editingLabel;
+    }
+
+    public function selectBatchForPreview(int $batchId): void
+    {
+        $batch = BoxLabelBatch::query()->where('production_order_id', $this->orderId)->find($batchId);
+        if ($batch === null) {
+            return;
+        }
+
+        $this->batchId = $batch->id;
+        unset($this->batch);
+        $this->editingLabel = false;
+        $this->syncEditorFieldsFromCurrentState();
+    }
+
+    public function applyLabelCustomization(): void
     {
         $this->validate([
-            'labels' => ['required', 'integer', 'min:1'],
+            'customItemCode' => ['nullable', 'string', 'max:40'],
+            'customItemDescription' => ['nullable', 'string', 'max:200'],
+            'customUnitsText' => ['nullable', 'string', 'max:60'],
+            'customExtraText' => ['nullable', 'string', 'max:140'],
+        ], attributes: [
+            'customItemCode' => 'código PT en etiqueta',
+            'customItemDescription' => 'título / descripción en etiqueta',
+            'customUnitsText' => 'texto de caja / unidades',
+            'customExtraText' => 'texto adicional',
+        ]);
+
+        if ($this->batch !== null) {
+            if (! $this->batchCanEdit($this->batch)) {
+                Flux::toast(variant: 'danger', text: 'Esta tanda ya se imprimió y no puede modificarse.');
+
+                return;
+            }
+
+            $this->persistLabelCustomization($this->batch);
+            $this->editingLabel = false;
+            Flux::toast(variant: 'success', text: "Etiqueta actualizada en la tanda ({$this->batch->labels} etiquetas). Lista para imprimir.");
+
+            return;
+        }
+
+        $this->editingLabel = false;
+        Flux::toast(variant: 'success', text: 'Ajuste aplicado a la vista previa. Se incluirá al generar las etiquetas.');
+    }
+
+    public function resetLabelCustomization(): void
+    {
+        if ($this->batch !== null && $this->batchCanEdit($this->batch)) {
+            BoxLabelZplOverride::clear($this->batch->id);
+        }
+
+        $this->reset('customItemCode', 'customItemDescription', 'customUnitsText', 'customExtraText');
+        $this->syncEditorFieldsFromCurrentState();
+        Flux::toast(variant: 'info', text: 'Texto original de la etiqueta restaurado.');
+    }
+
+    public function currentLastSequence(): int
+    {
+        if ($this->order === null) {
+            return 0;
+        }
+
+        $lot = $this->lot();
+        if ($lot === null) {
+            return (int) ($this->order->last_box_sequence ?? 0);
+        }
+
+        $currentRun = (int) ($this->order->current_box_run ?? 1);
+        if ($currentRun < 1) {
+            $currentRun = 1;
+        }
+
+        $maxSeq = (int) BoxLabel::query()
+            ->where('production_order_id', $this->order->id)
+            ->where('lot_code', $lot)
+            ->where('run_number', $currentRun)
+            ->max('sequence');
+
+        if ($maxSeq === 0) {
+            $maxSeq = (int) BoxLabel::query()
+                ->where('production_order_id', $this->order->id)
+                ->where('lot_code', $lot)
+                ->max('sequence');
+        }
+
+        return $maxSeq;
+    }
+
+    public function requestGenerate(): void
+    {
+        $this->executeGenerate(restartSequence: false);
+    }
+
+    public function executeGenerate(bool $restartSequence = false): void
+    {
+        $this->validate([
+            'labels' => ['required', 'integer', 'min:1', 'max:3000'],
             'productionDate' => ['required', 'date_format:Y-m-d'],
             'expirationDate' => ['required', 'date_format:Y-m-d'],
             'lotCode' => ['nullable', 'string', 'max:40'],
-        ], attributes: ['labels' => 'cantidad de etiquetas', 'productionDate' => 'fecha de producción', 'expirationDate' => 'fecha de vencimiento', 'lotCode' => 'lote']);
+            'customItemCode' => ['nullable', 'string', 'max:40'],
+            'customItemDescription' => ['nullable', 'string', 'max:200'],
+            'customUnitsText' => ['nullable', 'string', 'max:60'],
+            'customExtraText' => ['nullable', 'string', 'max:140'],
+        ], attributes: [
+            'labels' => 'cantidad de etiquetas',
+            'productionDate' => 'fecha de producción',
+            'expirationDate' => 'fecha de vencimiento',
+            'lotCode' => 'lote',
+            'customItemCode' => 'código PT en etiqueta',
+            'customItemDescription' => 'título / descripción en etiqueta',
+            'customUnitsText' => 'texto de caja / unidades',
+            'customExtraText' => 'texto adicional',
+        ]);
 
         try {
-            $batch = $generate->handle(Auth::user(), (int) $this->orderId, $this->labels, $this->date($this->productionDate) ?? today(), $this->date($this->expirationDate), $this->context(), trim($this->lotCode) === '' ? null : $this->lotCode);
+            $batch = app(GenerateBoxLabels::class)->handle(
+                Auth::user(),
+                (int) $this->orderId,
+                $this->labels,
+                $this->date($this->productionDate) ?? today(),
+                $this->date($this->expirationDate),
+                $this->context(),
+                trim($this->lotCode) === '' ? null : $this->lotCode,
+                restartSequence: $restartSequence,
+                customItemCode: trim($this->customItemCode) === '' ? null : $this->customItemCode,
+                customItemDescription: trim($this->customItemDescription) === '' ? null : $this->customItemDescription,
+                extraText: trim($this->customExtraText) === '' ? null : $this->customExtraText,
+                customUnitsText: trim($this->customUnitsText) === '' ? null : $this->customUnitsText,
+            );
         } catch (BoxLabelRuleViolation $e) {
             Flux::toast(variant: 'danger', text: $e->getMessage());
 
@@ -250,8 +758,21 @@ new #[Title('Etiquetas de caja')] class extends Component {
 
         $this->batchId = $batch->id;
         $this->lotCode = '';
+        $this->editingLabel = false;
         unset($this->order, $this->batch);
-        Flux::toast(variant: 'success', text: "{$batch->labels} etiquetas generadas. Lista para imprimir en Zebra o descargar ZPL.");
+        $this->syncEditorFieldsFromCurrentState();
+
+        $rangeInfo = "Cajas #{$batch->first_sequence} a #{$batch->last_sequence}";
+        if ($batch->is_reset) {
+            $rangeInfo .= " (Corrida {$batch->run_number}, tokens QR únicos)";
+        }
+
+        Flux::toast(variant: 'success', text: "{$batch->labels} etiquetas generadas ({$rangeInfo}). Lista para imprimir en Zebra.");
+    }
+
+    public function generate(bool $restartSequence = false): void
+    {
+        $this->executeGenerate($restartSequence);
     }
 }; ?>
 
@@ -260,23 +781,84 @@ new #[Title('Etiquetas de caja')] class extends Component {
     $preview = $this->preview();
     $max = $this->maxLabels();
     $printed = $this->printedLabels();
+    $lastSeq = $this->currentLastSequence();
     $tz = config('app.timezone');
     // The first label: its printed text (with its box code) and its QR, which carries only the box token.
     $boxes = $this->batch === null ? collect() : BoxLabel::query()->where('box_label_batch_id', $this->batch->id)->orderBy('sequence')->get(['code', 'qr_token']);
-    $nextBox = $preview === null ? null : BoxLot::boxCode($preview->lotCode, (int) BoxLabel::query()->where('production_order_id', $order->id)->where('lot_code', $preview->lotCode)->max('sequence') + 1);
+    $nextBox = $preview === null ? null : BoxLot::boxCode($preview->lotCode, 1);
     $shownPayload = $this->batch !== null
         ? $this->batch->qr_payload.($boxes->isEmpty() ? '' : "\nCaja: ".$boxes->first()->code)
         : $preview?->withBox((string) $nextBox)->encode();
     // Before generating there is no token yet: the preview QR shows the format with a sample.
     $shownQr = BoxQr::payload($boxes->first()?->qr_token ?? str_repeat('0', 32));
 
+    $canEditCurrentLabel = $this->batch === null ? ($preview !== null) : $this->batchCanEdit($this->batch);
+    $batchOverride = $this->batch === null ? null : BoxLabelZplOverride::get($this->batch->id);
+    $hasCustomOverride = false;
+    $displayItemCode = $preview?->itemCode ?? ($this->batch?->item_code ?? '');
+    $displayDesc = $preview?->itemDescription ?? ($this->batch?->item_description ?? '');
+    $displayUnitsLine = $preview !== null
+        ? $preview->unitsText()
+        : ($this->batch !== null ? $this->defaultUnitsLine((new Quantity((string) $this->batch->units_per_box))->display()) : '');
+    $displayExtraText = '';
+
     // Código ZPL exacto de la primera etiqueta para la simulación térmica física
     $sampleZpl = null;
-    if ($this->batch !== null && !empty($this->batch->zpl)) {
-        $firstZplEnd = strpos($this->batch->zpl, '^XZ');
-        $sampleZpl = $firstZplEnd !== false ? substr($this->batch->zpl, 0, $firstZplEnd + 3) : $this->batch->zpl;
+    if ($this->batch !== null) {
+        if ($this->editingLabel && $canEditCurrentLabel) {
+            $batchUnitsDisplay = (new Quantity((string) $this->batch->units_per_box))->display();
+            $defaultUnitsLine = $this->defaultUnitsLine($batchUnitsDisplay);
+            $unitsTrim = trim($this->customUnitsText);
+            $effectiveUnitsLabel = ($unitsTrim !== '' && $unitsTrim !== $defaultUnitsLine)
+                ? $unitsTrim
+                : ($defaultUnitsLine !== 'CAJA : '.$batchUnitsDisplay.' UNIDADES' ? $defaultUnitsLine : null);
+            $livePayload = new BoxLabelPayload(
+                orderRef: $this->batch->production_order_ref,
+                itemCode: trim($this->customItemCode) !== '' ? trim($this->customItemCode) : $this->batch->item_code,
+                itemDescription: trim($this->customItemDescription) !== '' ? trim($this->customItemDescription) : $this->batch->item_description,
+                unitsPerBox: $batchUnitsDisplay,
+                uomName: $this->batch->uom_name,
+                lotCode: $this->batch->lot_code,
+                barcode: $this->batch->barcode,
+                expirationDate: $this->batch->expiration_date,
+                boxCode: $boxes->first()?->code ?? BoxLot::boxCode($this->batch->lot_code, $this->batch->first_sequence),
+                unitsLabel: $effectiveUnitsLabel,
+                extraText: trim($this->customExtraText) !== '' ? trim($this->customExtraText) : null,
+            );
+            $sampleZpl = BoxLabelZpl::render($livePayload, $this->batch->production_date, $shownQr);
+            $displayItemCode = $livePayload->itemCode;
+            $displayDesc = $livePayload->itemDescription;
+            $displayUnitsLine = $livePayload->unitsText();
+            $displayExtraText = $livePayload->extraText ?? '';
+            $hasCustomOverride = $livePayload->itemCode !== $this->batch->item_code
+                || $livePayload->itemDescription !== $this->batch->item_description
+                || $livePayload->extraText !== null
+                || ($unitsTrim !== '' && $unitsTrim !== $defaultUnitsLine);
+        } else {
+            $resolvedBatchZpl = BoxLabelZplOverride::resolveZpl($this->batch);
+            if ($resolvedBatchZpl !== '') {
+                $firstZplEnd = strpos($resolvedBatchZpl, '^XZ');
+                $sampleZpl = $firstZplEnd !== false ? substr($resolvedBatchZpl, 0, $firstZplEnd + 3) : $resolvedBatchZpl;
+            }
+            if ($batchOverride !== null) {
+                $displayItemCode = $batchOverride['item_code'] !== '' ? $batchOverride['item_code'] : $this->batch->item_code;
+                $displayDesc = $batchOverride['item_description'] !== '' ? $batchOverride['item_description'] : $this->batch->item_description;
+                $displayUnitsLine = $batchOverride['units_text'] !== '' ? $batchOverride['units_text'] : $displayUnitsLine;
+                $displayExtraText = $batchOverride['extra_text'];
+                $hasCustomOverride = true;
+            }
+        }
     } elseif ($preview !== null) {
-        $sampleZpl = BoxLabelZpl::render($preview->withBox((string) ($nextBox ?? '0001')), today(), $shownQr);
+        $effectivePreview = $this->applyEditorOverridesToPayload($preview);
+        $sampleZpl = BoxLabelZpl::render($effectivePreview->withBox((string) ($nextBox ?? '0001')), today(), $shownQr);
+        $displayItemCode = $effectivePreview->itemCode;
+        $displayDesc = $effectivePreview->itemDescription;
+        $displayUnitsLine = $effectivePreview->unitsText();
+        $displayExtraText = $effectivePreview->extraText ?? '';
+        $hasCustomOverride = $effectivePreview->itemCode !== $preview->itemCode
+            || $effectivePreview->itemDescription !== $preview->itemDescription
+            || $effectivePreview->extraText !== null
+            || $effectivePreview->unitsText() !== $preview->unitsText();
     }
 @endphp
 
@@ -287,7 +869,7 @@ new #[Title('Etiquetas de caja')] class extends Component {
             <flux:subheading>QR para las cajas de producto. Formato exacto 10 × 8 cm para impresora Zebra (ZPL)</flux:subheading>
         </div>
 
-        {{-- Estado en tiempo real de la Zebra --}}
+        {{-- Estado en tiempo real de la Zebra y control de velocidad --}}
         <div class="flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 shadow-sm dark:border-zinc-700 dark:bg-zinc-800">
             @if ($printerStatus && ($printerStatus['online'] ?? false))
                 <span class="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -300,6 +882,13 @@ new #[Title('Etiquetas de caja')] class extends Component {
                     Zebra ({{ $printerIp }}): <strong class="text-rose-600 dark:text-rose-400">{{ $printerStatus['status_label'] ?? 'Sin conexión' }}</strong>
                 </span>
             @endif
+
+            <flux:modal.trigger name="zebra-speed-modal">
+                <flux:button size="xs" variant="filled" icon="adjustments-horizontal" title="Ajustar velocidad de impresión">
+                    Velocidad: {{ $printSpeed }} ips
+                </flux:button>
+            </flux:modal.trigger>
+
             <flux:button size="xs" variant="ghost" icon="arrow-path" wire:click="checkPrinter" wire:loading.attr="disabled" wire:target="checkPrinter">
                 Verificar
             </flux:button>
@@ -371,9 +960,9 @@ new #[Title('Etiquetas de caja')] class extends Component {
                     <dd class="font-medium tabular-nums">{{ $max ?? '—' }} <span class="text-xs font-normal text-zinc-500">(se puede generar más)</span></dd>
                 </dl>
 
-                <form wire:submit="generate" class="flex flex-col gap-4">
+                <form wire:submit="requestGenerate" class="flex flex-col gap-4">
                     <div class="grid gap-4 sm:grid-cols-3">
-                        <flux:input wire:model.live.debounce.400ms="labels" type="number" min="1" label="Cantidad de etiquetas" required />
+                        <flux:input wire:model.live.debounce.400ms="labels" type="number" min="1" max="3000" label="Cantidad de etiquetas (máx 3.000)" required />
                         <flux:input wire:model.live="productionDate" type="date" label="Fecha de producción" required />
                         <flux:input wire:model.live="expirationDate" type="date" label="Fecha de vencimiento" required />
                     </div>
@@ -394,28 +983,73 @@ new #[Title('Etiquetas de caja')] class extends Component {
                     @if ($over > 0)
                         <flux:callout variant="warning" icon="exclamation-triangle" heading="Supera lo sugerido por la OF en {{ $over }} etiquetas" text="Se permite para reponer etiquetas mal impresas o cajas averiadas. Queda registrado." />
                     @endif
-                    <flux:button type="submit" variant="primary" icon="qr-code" wire:loading.attr="disabled" wire:target="generate"
-                        wire:confirm="¿Generar {{ $labels }} etiquetas de caja para la OF {{ $order->ref }} con el lote {{ $this->lot() }}?{{ $over > 0 ? ' Supera en '.$over.' las sugeridas por la OF.' : '' }}">Generar etiquetas</flux:button>
+                    <flux:button type="submit" variant="primary" icon="qr-code" wire:loading.attr="disabled" wire:target="requestGenerate, executeGenerate">Generar etiquetas</flux:button>
                 </form>
             </div>
 
             <div class="flex flex-col gap-3">
-                <div class="flex items-center justify-between">
-                    <flux:heading size="lg" level="2">{{ $this->batch ? 'Etiquetas generadas' : 'Vista previa' }}</flux:heading>
-                    @if ($sampleZpl !== null)
-                        <span class="text-xs font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
-                            <span class="inline-block h-2 w-2 rounded-full bg-emerald-500"></span>
-                            Simulación Zebra ZT411 · 100 × 80 mm
-                        </span>
-                    @endif
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                        <flux:heading size="lg" level="2">{{ $this->batch ? 'Etiquetas generadas' : 'Vista previa' }}</flux:heading>
+                        @if ($hasCustomOverride)
+                            <flux:badge color="amber" size="sm" icon="pencil-square">Texto modificado</flux:badge>
+                        @endif
+                    </div>
+                    <div class="flex items-center gap-2">
+                        @if ($sampleZpl !== null && $canEditCurrentLabel)
+                            <flux:button size="xs" :variant="$editingLabel ? 'primary' : 'filled'" icon="pencil-square" wire:click="toggleLabelEditor">
+                                {{ $editingLabel ? 'Ocultar editor' : 'Modificar etiqueta' }}
+                            </flux:button>
+                        @endif
+                        @if ($sampleZpl !== null)
+                            <span class="text-xs font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                                <span class="inline-block h-2 w-2 rounded-full bg-emerald-500"></span>
+                                Simulación Zebra ZT411 · 100 × 80 mm
+                            </span>
+                        @endif
+                    </div>
                 </div>
+
+                @if ($editingLabel && $canEditCurrentLabel && $sampleZpl !== null)
+                    <div class="rounded-xl border border-amber-300 bg-amber-50/70 p-4 space-y-3 dark:border-amber-800 dark:bg-amber-950/30">
+                        <div class="flex items-center justify-between gap-2">
+                            <div class="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                                Editar texto de la etiqueta (se refleja en tiempo real antes de imprimir)
+                            </div>
+                            <flux:button size="xs" variant="ghost" icon="arrow-uturn-left" wire:click="resetLabelCustomization">
+                                Restaurar original
+                            </flux:button>
+                        </div>
+
+                        <div class="grid gap-3 sm:grid-cols-2">
+                            <flux:input wire:model.live.debounce.350ms="customItemCode" label="Código PT (encabezado)" maxlength="40" autocomplete="off" />
+                            <flux:input wire:model.live.debounce.350ms="customUnitsText" label="Línea de caja / unidades" maxlength="60" autocomplete="off" />
+                        </div>
+
+                        <flux:textarea wire:model.live.debounce.350ms="customItemDescription" label="Título / descripción en etiqueta" rows="2" maxlength="200" />
+
+                        <flux:input wire:model.live.debounce.350ms="customExtraText" label="Palabras o texto adicional (opcional, debajo de CAJA)"
+                            placeholder="Ej. EXPORTACIÓN, PROMO, SIN AZÚCAR, MAQUILA..." maxlength="140" autocomplete="off" />
+
+                        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <span class="text-[11px] text-zinc-600 dark:text-zinc-400">
+                                El código QR y la trazabilidad del lote se mantienen intactos.
+                            </span>
+                            <div class="flex items-center gap-2">
+                                <flux:button size="sm" variant="primary" icon="check" wire:click="applyLabelCustomization" wire:loading.attr="disabled" wire:target="applyLabelCustomization">
+                                    {{ $this->batch ? "Aplicar a las {$this->batch->labels} etiquetas" : 'Aplicar a vista previa' }}
+                                </flux:button>
+                            </div>
+                        </div>
+                    </div>
+                @endif
 
                 @if ($sampleZpl !== null)
                     @php($data = BoxLabelPayload::decode($shownPayload))
                     @php($ean = $this->batch?->barcode ?? (string) Itf14::forBox($order->item->barcode, Itf14::indicator()))
 
-                    {{-- Visor térmico reactivo fiel al resultado de la Zebra (igual que zebra.test) --}}
-                    <div x-data="{
+                    {{-- Visor térmico reactivo fiel al resultado de la Zebra --}}
+                    <div wire:key="box-preview-{{ md5((string) $sampleZpl) }}" x-data="{
                         zpl: @js($sampleZpl),
                         imgUrl: null,
                         loading: false,
@@ -463,17 +1097,20 @@ new #[Title('Etiquetas de caja')] class extends Component {
                             <div x-show="!imgUrl && !loading" class="w-full aspect-[10/8] p-4 text-black flex flex-col justify-between select-none font-sans">
                                 <div class="text-center">
                                     <div class="text-xl font-black tracking-wide leading-none uppercase">
-                                        {{ $data['item'] ?? ($preview?->itemCode ?? '') }}
+                                        {{ $displayItemCode }}
                                     </div>
-                                    <div class="text-sm font-black leading-tight mt-1 uppercase line-clamp-2">
-                                        {{ $data['description'] ?? ($preview?->itemDescription ?? '') }}
+                                    <div class="text-sm font-black leading-tight mt-1 uppercase line-clamp-3">
+                                        {{ $displayDesc }}
                                     </div>
                                 </div>
                                 <div class="flex items-center justify-between gap-2 px-1">
                                     <div class="space-y-1 text-sm font-black tracking-tight">
-                                        <div>LOTE: <span class="font-mono">{{ $data['lot'] ?? ($preview?->lotCode ?? '') }}</span></div>
-                                        <div>VENCE: <span class="font-mono">{{ $preview?->expirationDate->format('m/Y') ?? '' }}</span></div>
-                                        <div data-label-units>{{ $preview?->unitsText() ?? ($this->factor ? 'CAJA : '.(new Quantity((string) $this->factor->units_per_box))->display().' UNIDADES' : '') }}</div>
+                                        <div>LOTE: <span class="font-mono">{{ $data['lot'] ?? ($preview?->lotCode ?? ($this->batch?->lot_code ?? '')) }}</span></div>
+                                        <div>VENCE: <span class="font-mono">{{ $this->batch?->expiration_date->format('m/Y') ?? ($preview?->expirationDate->format('m/Y') ?? '') }}</span></div>
+                                        <div data-label-units>{{ $displayUnitsLine }}</div>
+                                        @if ($displayExtraText !== '')
+                                            <div class="text-xs font-bold leading-tight pt-0.5">{{ $displayExtraText }}</div>
+                                        @endif
                                     </div>
                                     <div class="shrink-0 flex items-center justify-center">
                                         <div class="h-24 w-24 [&_svg]:h-full [&_svg]:w-full">{!! BoxLabelQr::svg($shownQr) !!}</div>
@@ -519,9 +1156,21 @@ new #[Title('Etiquetas de caja')] class extends Component {
 
         @if ($order->boxLabelBatches->isNotEmpty())
             @php($prints = BoxLabelPrint::query()->where('production_order_id', $order->id)->selectRaw('box_label_batch_id, count(*) as n')->groupBy('box_label_batch_id')->pluck('n', 'box_label_batch_id')->map(fn ($n) => (int) $n)->all())
+            @php($printerLock = $this->getActivePrinterLock())
             {{-- Box numbers of each batch: they continue the lot's sequence across batches. --}}
             @php($ranges = BoxLabel::query()->where('production_order_id', $order->id)->groupBy('box_label_batch_id')->selectRaw('box_label_batch_id, min(sequence) as first, max(sequence) as last')->get()->keyBy('box_label_batch_id'))
             <div>
+                @if ($printerLock)
+                    <div class="mb-4 flex items-center justify-between rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+                        <div class="flex items-center gap-2">
+                            <flux:icon icon="lock-closed" class="size-5 text-amber-600 dark:text-amber-400 shrink-0" />
+                            <div>
+                                <strong>Impresora Zebra en uso exclusivo:</strong> {{ $printerLock['user_name'] }} está imprimiendo el lote <code class="font-mono font-bold">{{ $printerLock['lot_code'] }}</code> (Trabajo #{{ $printerLock['job_id'] }}). Por control de búfer, no se permiten impresiones concurrentes.
+                            </div>
+                        </div>
+                        <flux:button size="xs" variant="ghost" wire:click="forceUnlockPrinter" class="text-amber-700 hover:text-amber-900 dark:text-amber-300">Liberar bloqueo</flux:button>
+                    </div>
+                @endif
                 <flux:heading size="lg" level="2" class="mb-1">Etiquetas generadas para esta orden</flux:heading>
                 <flux:text class="mb-3 text-sm">Cada tanda se imprime una sola vez. ¿Faltan cajas por etiquetar? Usa <strong>Generar etiquetas</strong>: con el mismo lote el consecutivo sigue (por ejemplo #0601 en adelante); un lote nuevo empieza en #0001. Cada caja recibe un QR nuevo.</flux:text>
                 <flux:table>
@@ -532,26 +1181,67 @@ new #[Title('Etiquetas de caja')] class extends Component {
                         <flux:table.column>Vence</flux:table.column>
                         <flux:table.column align="end">Etiquetas</flux:table.column>
                         <flux:table.column>Por</flux:table.column>
-                        <flux:table.column align="end">Impresa en Zebra</flux:table.column>
+                        <flux:table.column align="end">Estado Impresión</flux:table.column>
                         <flux:table.column align="end"><span class="sr-only">Acciones</span></flux:table.column>
                     </flux:table.columns>
                     <flux:table.rows>
                         @foreach ($order->boxLabelBatches->sortByDesc('id') as $b)
+                            @php($job = $b->latestPrintJob)
                             <flux:table.row :key="$b->id">
                                 <flux:table.cell class="whitespace-nowrap text-xs tabular-nums">{{ $b->generated_at->timezone($tz)->format('d/m/Y H:i') }}</flux:table.cell>
                                 <flux:table.cell class="font-mono">{{ $b->lot_code }}</flux:table.cell>
                                 @php($range = $ranges->get($b->id))
-                                <flux:table.cell class="whitespace-nowrap font-mono text-sm" data-batch-range>{{ $range ? '#'.str_pad((string) $range->first, 4, '0', STR_PAD_LEFT).' – #'.str_pad((string) $range->last, 4, '0', STR_PAD_LEFT) : '—' }}</flux:table.cell>
+                                <flux:table.cell class="whitespace-nowrap font-mono text-sm" data-batch-range>
+                                    {{ $range ? '#'.str_pad((string) $range->first, 4, '0', STR_PAD_LEFT).' – #'.str_pad((string) $range->last, 4, '0', STR_PAD_LEFT) : '#'.$b->first_sequence.' - #'.$b->last_sequence }}
+                                    @if ($b->is_reset)
+                                        <flux:badge color="amber" size="sm" class="ml-1">Reinicio (C{{ $b->run_number }})</flux:badge>
+                                    @endif
+                                </flux:table.cell>
                                 <flux:table.cell>{{ $b->expiration_date->format('d/m/Y') }}</flux:table.cell>
-                                <flux:table.cell align="end" class="tabular-nums">{{ $b->labels }}</flux:table.cell>
+                                <flux:table.cell align="end" class="tabular-nums font-semibold">{{ $b->labels }}</flux:table.cell>
                                 <flux:table.cell>{{ $b->generator->name }}</flux:table.cell>
-                                <flux:table.cell align="end" class="tabular-nums">{{ ($prints[$b->id] ?? 0) === 0 ? 'No' : $prints[$b->id].' '.(($prints[$b->id] ?? 0) === 1 ? 'vez' : 'veces') }}</flux:table.cell>
+                                <flux:table.cell align="end">
+                                    @if ($job && in_array($job->status, ['paused_error', 'cancelled'], true) && $job->pending_labels > 0)
+                                        <div class="flex items-center justify-end gap-1">
+                                            <flux:badge color="rose" size="sm" icon="exclamation-circle" title="{{ $job->error_reason ?? 'Pausada' }}">
+                                                Pausada ({{ $job->printed_labels }}/{{ $job->total_labels }})
+                                            </flux:badge>
+                                        </div>
+                                    @elseif ($job && $job->status === 'printing')
+                                        <div class="flex items-center justify-end gap-1">
+                                            <flux:badge color="blue" size="sm" icon="arrow-path" class="animate-pulse">
+                                                Imprimiendo ({{ $job->printed_labels }}/{{ $job->total_labels }})
+                                            </flux:badge>
+                                        </div>
+                                    @elseif (($prints[$b->id] ?? 0) > 0 || ($job && $job->status === 'completed'))
+                                        <flux:badge color="emerald" size="sm" icon="check">
+                                            {{ ($prints[$b->id] ?? 0) === 1 ? '1 vez' : (($prints[$b->id] ?? 0) > 1 ? $prints[$b->id].' veces' : 'Impresa') }}
+                                        </flux:badge>
+                                    @else
+                                        <span class="text-xs text-zinc-400">Sin imprimir</span>
+                                    @endif
+                                </flux:table.cell>
                                 <flux:table.cell align="end">
                                     {{-- A batch goes to paper once: printing it again would repeat QR tokens already on other boxes. --}}
-                                    @if (($prints[$b->id] ?? 0) === 0)
-                                        <flux:button size="sm" variant="ghost" icon="printer" wire:click="printBatchDirect({{ $b->id }})" title="Imprimir directo en Zebra">Imprimir</flux:button>
-                                    @else
+                                    @if (($prints[$b->id] ?? 0) > 0)
                                         <span class="text-xs text-zinc-500">No se reimprime</span>
+                                    @else
+                                        <div class="flex items-center justify-end gap-1">
+                                            @if ($job && in_array($job->status, ['paused_error', 'cancelled'], true) && $job->pending_labels > 0)
+                                                @if ($printerLock && ($printerLock['job_id'] ?? null) !== $job->id)
+                                                    <flux:button size="sm" variant="ghost" disabled icon="lock-closed" title="Impresora ocupada por {{ $printerLock['user_name'] }}">En uso</flux:button>
+                                                @else
+                                                    <flux:button size="sm" variant="danger" icon="play" wire:click="resumePrintJob({{ $job->id }})" title="Reanudar desde caja #{{ $job->next_sequence }}">Reanudar #{{ $job->next_sequence }}</flux:button>
+                                                @endif
+                                            @elseif ($job && $job->status === 'printing')
+                                                <flux:button size="sm" variant="subtle" icon="arrow-path" wire:click="openJobMonitor({{ $job->id }})" title="Ver progreso de impresión">Monitorear</flux:button>
+                                            @elseif ($printerLock)
+                                                <flux:button size="sm" variant="ghost" disabled icon="lock-closed" title="Impresora ocupada por {{ $printerLock['user_name'] }}">En uso</flux:button>
+                                            @else
+                                                <flux:button size="sm" variant="ghost" icon="pencil-square" wire:click="selectBatchForPreview({{ $b->id }})" title="Previsualizar y modificar texto antes de imprimir">Editar</flux:button>
+                                                <flux:button size="sm" variant="ghost" icon="printer" wire:click="printBatchDirect({{ $b->id }})" title="Imprimir directo en Zebra">Imprimir</flux:button>
+                                            @endif
+                                        </div>
                                     @endif
                                 </flux:table.cell>
                             </flux:table.row>
@@ -561,4 +1251,188 @@ new #[Title('Etiquetas de caja')] class extends Component {
             </div>
         @endif
     @endif
+
+    {{-- Modal para regular la velocidad de la impresora Zebra (Flux) --}}
+    <flux:modal name="zebra-speed-modal" class="w-full max-w-md">
+        <div class="flex flex-col gap-4">
+            <div class="flex items-start gap-3">
+                <div class="rounded-full bg-indigo-100 p-2 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
+                    <flux:icon icon="bolt" class="size-6" />
+                </div>
+                <div>
+                    <flux:heading size="lg">Velocidad de impresión Zebra</flux:heading>
+                    <flux:subheading>
+                        Regula la velocidad en pulgadas por segundo (IPS) para la Zebra ZT411 ({{ $printerIp }}). El cambio se guarda inmediatamente.
+                    </flux:subheading>
+                </div>
+            </div>
+
+            <div class="rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-sm space-y-3 dark:border-zinc-700 dark:bg-zinc-800/60">
+                <div class="flex items-center justify-between">
+                    <span class="text-zinc-700 dark:text-zinc-200 font-medium">Velocidad activa:</span>
+                    <flux:badge color="indigo" size="lg" class="font-bold">{{ $printSpeed }} ips (~{{ round($printSpeed * 25.4) }} mm/s)</flux:badge>
+                </div>
+
+                <div class="text-xs text-zinc-500">Selecciona una velocidad rápida predefinida:</div>
+
+                <div class="grid grid-cols-2 gap-2">
+                    @foreach ([
+                        3 => ['label' => '3 IPS', 'desc' => 'Muy lenta (~76 mm/s)'],
+                        4 => ['label' => '4 IPS', 'desc' => 'Moderada (~102 mm/s)'],
+                        6 => ['label' => '6 IPS', 'desc' => 'Recomendada (~152 mm/s)'],
+                        8 => ['label' => '8 IPS', 'desc' => 'Rápida (~203 mm/s)'],
+                        10 => ['label' => '10 IPS', 'desc' => 'Muy rápida (~254 mm/s)'],
+                        12 => ['label' => '12 IPS', 'desc' => 'Máxima (~305 mm/s)'],
+                    ] as $spd => $info)
+                        <button type="button" wire:click="setZebraSpeed({{ $spd }})"
+                            class="flex flex-col items-start p-2.5 rounded-lg border text-left transition-all {{ $printSpeed === $spd ? 'border-indigo-600 bg-indigo-50 dark:border-indigo-400 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 ring-2 ring-indigo-500/30' : 'border-zinc-200 bg-white hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200' }}">
+                            <div class="flex items-center justify-between w-full">
+                                <span class="font-bold text-sm">{{ $info['label'] }}</span>
+                                @if ($printSpeed === $spd)
+                                    <flux:icon icon="check" class="size-4 text-indigo-600 dark:text-indigo-400" />
+                                @endif
+                            </div>
+                            <span class="text-[11px] text-zinc-500 dark:text-zinc-400 leading-tight mt-0.5">{{ $info['desc'] }}</span>
+                        </button>
+                    @endforeach
+                </div>
+
+                <div class="pt-2 border-t border-zinc-200 dark:border-zinc-700">
+                    <div class="flex items-end gap-2">
+                        <div class="flex-1">
+                            <flux:input wire:model="printSpeed" type="number" min="2" max="14" label="O ingresa un valor exacto (2 a 14 IPS)" />
+                        </div>
+                        <flux:button type="button" variant="primary" wire:click="setZebraSpeed($wire.printSpeed)">Guardar</flux:button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="flex justify-end gap-2">
+                <flux:modal.close>
+                    <flux:button variant="ghost">Cerrar</flux:button>
+                </flux:modal.close>
+            </div>
+        </div>
+    </flux:modal>
+
+    {{-- Modal interactivo de monitoreo de impresión por sub-lotes y detección física (Flux) --}}
+    <flux:modal name="zebra-print-monitor-modal" class="w-full max-w-lg">
+        @php($job = $this->activeJob)
+        @if ($job)
+            <div class="flex flex-col gap-4" @if ($isPrinting) wire:poll.300ms="processActivePrintJob" @endif>
+                <div class="flex items-start justify-between">
+                    <div>
+                        <flux:heading size="lg">Monitor de Impresión Zebra ZT411</flux:heading>
+                        <flux:subheading>Lote: <span class="font-mono font-medium text-zinc-900 dark:text-white">{{ $job->lot_code }}</span> · Orden #{{ $job->production_order_id }}</flux:subheading>
+                    </div>
+                    <div>
+                        @if ($job->status === 'completed')
+                            <flux:badge color="emerald" size="lg" icon="check-circle">Completado</flux:badge>
+                        @elseif ($job->status === 'paused_error')
+                            <flux:badge color="amber" size="lg" icon="pause-circle">Pausada ({{ $job->printed_labels }}/{{ $job->total_labels }})</flux:badge>
+                        @elseif ($job->status === 'printing')
+                            <flux:badge color="blue" size="lg" icon="arrow-path" class="animate-pulse">
+                                @if (($job->sent_labels ?? 0) >= $job->total_labels && $job->printed_labels < $job->total_labels)
+                                    Finalizando salida física ({{ $job->printed_labels }}/{{ $job->total_labels }})...
+                                @else
+                                    Imprimiendo ({{ $job->printed_labels }}/{{ $job->total_labels }})...
+                                @endif
+                            </flux:badge>
+                        @else
+                            <flux:badge color="zinc" size="lg">{{ ucfirst($job->status) }}</flux:badge>
+                        @endif
+                    </div>
+                </div>
+
+                {{-- Barra de Progreso Físico --}}
+                <div class="space-y-1.5">
+                    <div class="flex justify-between text-xs font-medium">
+                        <span>Avance físico: <strong>{{ $job->printed_labels }}</strong> de <strong>{{ $job->total_labels }}</strong> etiquetas</span>
+                        <span class="font-bold">{{ $job->progressPercent() }}%</span>
+                    </div>
+                    <div class="w-full bg-zinc-200 dark:bg-zinc-800 rounded-full h-3 overflow-hidden">
+                        <div class="h-3 rounded-full transition-all duration-300 {{ $job->status === 'paused_error' ? 'bg-amber-500' : ($job->status === 'completed' ? 'bg-emerald-500' : 'bg-blue-600') }}"
+                             style="width: {{ $job->progressPercent() }}%"></div>
+                    </div>
+                </div>
+
+                {{-- Detalle de Consecutivo y Sub-lotes --}}
+                <div class="grid grid-cols-2 gap-2 text-xs bg-zinc-50 dark:bg-zinc-900/60 p-3 rounded-lg border border-zinc-200 dark:border-zinc-800">
+                    <div>
+                        <span class="text-zinc-500">Última caja impresa:</span>
+                        <div class="font-mono font-semibold text-zinc-900 dark:text-white text-sm">
+                            {{ $job->last_printed_sequence > 0 ? '#'.str_pad((string)$job->last_printed_sequence, 4, '0', STR_PAD_LEFT) : 'Ninguna aún' }}
+                        </div>
+                    </div>
+                    <div>
+                        <span class="text-zinc-500">Siguiente caja a imprimir:</span>
+                        <div class="font-mono font-semibold text-blue-600 dark:text-blue-400 text-sm">
+                            {{ $job->pending_labels > 0 ? '#'.str_pad((string)($resumeSequence ?? $job->next_sequence), 4, '0', STR_PAD_LEFT) : '—' }}
+                        </div>
+                    </div>
+                </div>
+
+                {{-- Alerta de error físico si ocurrió --}}
+                @if ($job->status === 'paused_error')
+                    <div class="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-200 text-sm space-y-1.5">
+                        <div class="font-semibold flex items-center gap-1.5">
+                            <flux:icon icon="exclamation-triangle" class="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                            <span>Impresión detenida: {{ $job->error_reason ?? 'Error físico o pausa en la impresora' }}</span>
+                        </div>
+                        <p class="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                            La Zebra se detuvo de forma segura sin perder la cuenta física. Se imprimieron <strong>{{ $job->printed_labels }}</strong> de <strong>{{ $job->total_labels }}</strong> etiquetas (quedan <strong>{{ $job->pending_labels }}</strong> pendientes). Despause la máquina en su panel frontal o corrija el rollo/cabezal y presione <strong>Reanudar</strong> para continuar exactamente en la <strong>Caja #{{ str_pad((string)($resumeSequence ?? $job->next_sequence), 4, '0', STR_PAD_LEFT) }}</strong>.
+                        </p>
+                    </div>
+                @endif
+
+                @if ($job->status === 'completed')
+                    <div class="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-900 dark:text-emerald-200 text-sm">
+                        <div class="font-semibold flex items-center gap-1.5">
+                            <flux:icon icon="check-circle" class="size-4 text-emerald-600 dark:text-emerald-400" />
+                            <span>¡Todas las {{ $job->total_labels }} etiquetas fueron impresas exitosamente!</span>
+                        </div>
+                    </div>
+                @endif
+
+                <div class="flex items-center justify-between pt-2">
+                    @if ($job->status === 'paused_error')
+                        <div class="flex flex-col gap-2.5 w-full">
+                            <div class="flex items-end gap-2">
+                                <div class="w-36">
+                                    <flux:input wire:model.live="resumeSequence" type="number" min="{{ $job->start_sequence }}" max="{{ $job->end_sequence }}" label="Desde Caja #" />
+                                </div>
+                                <div class="flex-1">
+                                    <flux:button variant="danger" icon="play" class="w-full" wire:click="resumePrintJob({{ $job->id }})">
+                                        Reanudar desde Caja #{{ str_pad((string)($resumeSequence ?? $job->next_sequence), 4, '0', STR_PAD_LEFT) }} ({{ max(1, $job->end_sequence - (int)($resumeSequence ?? $job->next_sequence) + 1) }} pendientes)
+                                    </flux:button>
+                                </div>
+                            </div>
+                            <div class="flex justify-end">
+                                <flux:button variant="ghost" size="sm" wire:click="cancelPrintJob({{ $job->id }})">Cancelar etiquetas restantes</flux:button>
+                            </div>
+                        </div>
+                    @elseif ($job->status === 'printing')
+                        <div class="flex items-center gap-2 text-xs text-zinc-500">
+                            <flux:icon icon="arrow-path" class="size-4 animate-spin text-blue-500" />
+                            @if (($job->sent_labels ?? 0) >= $job->total_labels && $job->printed_labels < $job->total_labels)
+                                <span>Esperando salida física de las últimas {{ $job->total_labels - $job->printed_labels }} etiquetas...</span>
+                            @else
+                                <span>Imprimiendo en sincronía física con la Zebra...</span>
+                            @endif
+                        </div>
+                        <flux:button variant="ghost" size="sm" wire:click="pausePrintJob({{ $job->id }})">Pausar</flux:button>
+                    @else
+                        <flux:spacer />
+                        <flux:modal.close>
+                            <flux:button variant="primary">Aceptar</flux:button>
+                        </flux:modal.close>
+                    @endif
+                </div>
+            </div>
+        @else
+            <div class="p-4 text-center text-zinc-500">
+                No hay ningún trabajo de impresión activo seleccionado.
+            </div>
+        @endif
+    </flux:modal>
 </section>

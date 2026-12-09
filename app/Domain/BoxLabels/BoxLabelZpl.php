@@ -18,7 +18,6 @@ use Carbon\CarbonImmutable;
  *   │ VENCE: 10/2028           │    QR    │  │
  *   │ CAJA : 24 UNIDADES       │ (Grande) │  │
  *   │                          └──────────┘  │
- *   │                       Caja 33128293-0001│
  *   │  ║│║│║ ITF-14 ║│║│║     ┌────────────┐ │
  *   │   (01)17701008628660    │Tecnoal Logo│ │
  *   │                         └────────────┘ │
@@ -37,59 +36,105 @@ final class BoxLabelZpl
      * One label per box, in order.
      *
      * @param  list<array{code: string, token: string}>  $boxes
+     * @param  array<string, mixed>|null  $overrideConfig
      */
-    public static function renderBoxes(BoxLabelPayload $payload, CarbonImmutable $productionDate, array $boxes): string
+    public static function renderBoxes(BoxLabelPayload $payload, CarbonImmutable $productionDate, array $boxes, ?array $overrideConfig = null): string
     {
-        return implode('', array_map(fn (array $box) => self::render($payload->withBox($box['code']), $productionDate, BoxQr::payload($box['token'])), $boxes));
+        return implode('', array_map(fn (array $box) => self::render($payload->withBox($box['code']), $productionDate, BoxQr::payload($box['token']), $overrideConfig), $boxes));
     }
 
     /**
      * One label: the text of $payload and a QR with $qrContent.
+     *
+     * @param  array<string, mixed>|null  $overrideConfig
      */
-    public static function render(BoxLabelPayload $payload, CarbonImmutable $productionDate, string $qrContent): string
+    public static function render(BoxLabelPayload $payload, CarbonImmutable $productionDate, string $qrContent, ?array $overrideConfig = null): string
     {
+        $cfg = $overrideConfig ?? LabelFormatConfig::box();
         $f = fn (string $text) => self::field($text);
 
         // Vencimiento en formato MM/AAAA (ej. 10/2028) fiel al formato del .lbl
         $expirationFormatted = $payload->expirationDate->format('m/Y');
 
+        // Ajuste dinámico de descripción de producto para evitar que ZPL ^FB sobreescriba líneas en títulos largos o muy largos
+        $descText = $f($payload->itemDescription);
+        $descLen = mb_strlen($descText);
+        $longThreshold = (int) ($cfg['desc_long_threshold'] ?? 45);
+
+        if ($descLen > 85) {
+            $descFontH = (int) ($cfg['desc_font_h_extra_long'] ?? 24);
+            $descFontW = (int) ($cfg['desc_font_w_extra_long'] ?? 24);
+            $descLines = 4;
+        } elseif ($descLen > $longThreshold) {
+            $descFontH = (int) ($cfg['desc_font_h_long'] ?? 28);
+            $descFontW = (int) ($cfg['desc_font_w_long'] ?? 28);
+            $descLines = 3;
+        } else {
+            $descFontH = (int) ($cfg['desc_font_h'] ?? 36);
+            $descFontW = (int) ($cfg['desc_font_w'] ?? 38);
+            $descLines = 3;
+        }
+
+        $width = (int) ($cfg['width_dots'] ?? self::WIDTH_DOTS);
+        $height = (int) ($cfg['height_dots'] ?? self::HEIGHT_DOTS);
+        $speed = (int) ($cfg['print_speed'] ?? LabelFormatConfig::printSpeed());
+        $speed = max(2, min(14, $speed));
+
+        $ptText = $f($payload->itemCode);
+        $ptFontH = (int) ($cfg['pt_font_h'] ?? 54);
+        $ptFontW = (int) ($cfg['pt_font_w'] ?? 56);
+        if (mb_strlen($ptText) > 18) {
+            $ptFontH = min($ptFontH, 40);
+            $ptFontW = min($ptFontW, 42);
+        }
+
+        $cajaLine = $f($payload->unitsText());
+
         $lines = [
             '^XA',
             '^CI28',
-            '^PW'.self::WIDTH_DOTS,
-            '^LL'.self::HEIGHT_DOTS,
+            '^PW'.$width,
+            '^LL'.$height,
             '^LS0',
-            // Encabezado Centrado: Código PT y Descripción (Arial Black bold)
-            '^FO30,20^FB740,1,0,C^A0N,46,48^FD'.$f($payload->itemCode).'^FS',
-            '^FO30,75^FB740,2,4,C^A0N,40,42^FD'.$f($payload->itemDescription).'^FS',
+            '^PR'.$speed.','.$speed.','.$speed,
+            // Encabezado Centrado: Código PT y Descripción
+            '^FO'.($cfg['pt_x'] ?? 30).','.($cfg['pt_y'] ?? 18).'^FB'.($cfg['pt_w'] ?? 740).',1,0,C^A0N,'.$ptFontH.','.$ptFontW.'^FD'.$ptText.'^FS',
+            '^FO'.($cfg['desc_x'] ?? 30).','.($cfg['desc_y'] ?? 76).'^FB'.($cfg['desc_w'] ?? 740).','.$descLines.',2,C^A0N,'.$descFontH.','.$descFontW.'^FD'.$descText.'^FS',
             // Bloque izquierdo: Lote, Vencimiento, Unidades por caja
-            '^FO35,190^A0N,42,42^FDLOTE: '.$f($payload->lotCode).'^FS',
-            '^FO35,250^A0N,42,42^FDVENCE: '.$expirationFormatted.'^FS',
-            '^FO35,310^A0N,42,42^FD'.$f($payload->unitsText()).'^FS',
-            // Código QR a la derecha en el bloque medio (más grande, ampliación 6)
-            '^FO545,150^BQN,2,6^FH_^FDMA,'.self::hexField($qrContent).'^FS',
+            '^FO'.($cfg['details_x'] ?? 35).','.($cfg['lot_y'] ?? 190).'^A0N,'.($cfg['details_font_size'] ?? 40).','.($cfg['details_font_size'] ?? 40).'^FDLOTE: '.$f($payload->lotCode).'^FS',
+            '^FO'.($cfg['details_x'] ?? 35).','.($cfg['vence_y'] ?? 248).'^A0N,'.($cfg['details_font_size'] ?? 40).','.($cfg['details_font_size'] ?? 40).'^FDVENCE: '.$expirationFormatted.'^FS',
+            '^FO'.($cfg['details_x'] ?? 35).','.($cfg['caja_units_y'] ?? 306).'^A0N,'.($cfg['details_font_size'] ?? 40).','.($cfg['details_font_size'] ?? 40).'^FD'.$cajaLine.'^FS',
+            // Restablecer estado global ^BY a altura por defecto antes del QR para evitar desplazamiento vertical en hardware Zebra
+            '^BY2,3,10',
+            // Código QR a la derecha en el bloque medio (ampliación máxima 8 respetando márgenes y centrado con logo)
+            '^FO'.($cfg['qr_x'] ?? 520).','.($cfg['qr_y'] ?? 165).'^BQN,2,'.($cfg['qr_mag'] ?? 8).'^FH_^FDMA,'.self::hexField($qrContent).'^FS',
         ];
 
-        // Código de caja legible debajo del QR: con él una persona identifica la caja si el QR no lee.
-        if ($payload->boxCode !== null) {
-            $lines[] = '^FO492,345^FB280,1,0,C^A0N,30,30^FDCaja '.$f($payload->boxCode).'^FS';
+        // Texto o palabras adicionales opcionales agregadas en previsualización (en espacio libre bajo CAJA)
+        $extraText = trim((string) ($payload->extraText ?? ''));
+        if ($extraText !== '') {
+            $extraCleaned = $f($extraText);
+            $extraFont = mb_strlen($extraCleaned) > 45 ? 24 : 28;
+            $lines[] = '^FO'.($cfg['extra_text_x'] ?? 35).','.($cfg['extra_text_y'] ?? 356).'^FB'.($cfg['extra_text_w'] ?? 460).',2,2,L^A0N,'.$extraFont.','.$extraFont.'^FD'.$extraCleaned.'^FS';
         }
 
-        // Código de barras EAN-14 a la izquierda abajo (ITF-14 / ^B2)
+        // Logo Tecnoal
+        if ($cfg['logo_show'] ?? true) {
+            $lines[] = '^FO'.($cfg['logo_x'] ?? 535).','.($cfg['logo_y'] ?? 450).self::LOGO_TECNOAL.'^FS';
+        }
+
+        // Código de barras EAN-14 a la izquierda abajo (ITF-14 / ^B2 sin altura en ^BY para no contaminar otros campos)
         if (Itf14::isValid($payload->barcode)) {
-            $lines[] = '^FO35,410^BY4,2.5,150^B2N,150,N,N,N^FD'.$payload->barcode.'^FS';
-            $lines[] = '^FO35,570^FB490,1,0,C^A0N,30,30^FD(01)'.$payload->barcode.'^FS';
+            $barcodeH = (int) ($cfg['barcode_height'] ?? 90);
+            $barcodeW = (int) ($cfg['barcode_by_w'] ?? 3);
+            $lines[] = '^FO'.($cfg['barcode_x'] ?? 60).','.($cfg['barcode_y'] ?? 440).'^BY'.$barcodeW.',2.5^B2N,'.$barcodeH.',N,N,N^FD'.$payload->barcode.'^FS';
+            $lines[] = '^FO'.($cfg['barcode_text_x'] ?? 40).','.($cfg['barcode_text_y'] ?? 560).'^FB'.($cfg['barcode_text_w'] ?? 390).',1,0,C^A0N,'.($cfg['barcode_text_font'] ?? 28).','.($cfg['barcode_text_font'] ?? 28).'^FD(01)'.$payload->barcode.'^FS';
         }
-
-        // Logo Tecnoal abajo a la derecha (donde estaba el QR)
-        $lines[] = '^FO535,445'.self::LOGO_TECNOAL.'^FS';
 
         $lines[] = '^PQ1,0,1,Y';
         $lines[] = '^XZ';
 
-        return implode('
-', $lines).'
-';
+        return implode("\n", $lines)."\n";
     }
 
     /**

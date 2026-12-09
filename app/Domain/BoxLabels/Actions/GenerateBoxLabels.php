@@ -4,6 +4,7 @@ namespace App\Domain\BoxLabels\Actions;
 
 use App\Domain\BoxLabels\BoxLabelPayload;
 use App\Domain\BoxLabels\BoxLabelZpl;
+use App\Domain\BoxLabels\BoxLabelZplOverride;
 use App\Domain\BoxLabels\BoxLot;
 use App\Domain\BoxLabels\BoxQr;
 use App\Domain\BoxLabels\Exceptions\BoxLabelRuleViolation;
@@ -46,8 +47,22 @@ class GenerateBoxLabels
 
     public const LOT_PATTERN = '/^[A-Za-z0-9._\/-]{1,40}$/';
 
-    public function handle(User $user, int $productionOrderId, int $labels, CarbonImmutable $productionDate, ?CarbonImmutable $expirationDate, TraceContext $ctx, ?string $lotCode = null): BoxLabelBatch
-    {
+    public const MAX_LABELS = 3000;
+
+    public function handle(
+        User $user,
+        int $productionOrderId,
+        int $labels,
+        CarbonImmutable $productionDate,
+        ?CarbonImmutable $expirationDate,
+        TraceContext $ctx,
+        ?string $lotCode = null,
+        bool $restartSequence = false,
+        ?string $customItemCode = null,
+        ?string $customItemDescription = null,
+        ?string $extraText = null,
+        ?string $customUnitsText = null,
+    ): BoxLabelBatch {
         Gate::forUser($user)->authorize(Permission::BoxLabelsPrint->value);
 
         if ($productionDate->startOfDay()->greaterThan(today())) {
@@ -58,9 +73,17 @@ class GenerateBoxLabels
             throw BoxLabelRuleViolation::invalidQuantity();
         }
 
-        $lotCode = $lotCode === null ? null : trim($lotCode);
+        if ($labels > self::MAX_LABELS) {
+            throw BoxLabelRuleViolation::quantityExceedsMaximum(self::MAX_LABELS);
+        }
 
-        return DB::transaction(function () use ($user, $productionOrderId, $labels, $productionDate, $expirationDate, $ctx, $lotCode): BoxLabelBatch {
+        $lotCode = $lotCode === null ? null : trim($lotCode);
+        $customItemCode = $customItemCode === null ? null : trim($customItemCode);
+        $customItemDescription = $customItemDescription === null ? null : trim($customItemDescription);
+        $extraText = $extraText === null ? null : trim($extraText);
+        $customUnitsText = $customUnitsText === null ? null : trim($customUnitsText);
+
+        return DB::transaction(function () use ($user, $productionOrderId, $labels, $productionDate, $expirationDate, $ctx, $lotCode, $restartSequence, $customItemCode, $customItemDescription, $extraText, $customUnitsText): BoxLabelBatch {
             // The lock serialises batches of one order: box codes continue the lot without gaps or repeats.
             $order = ProductionOrder::query()->lockForUpdate()->findOrFail($productionOrderId);
 
@@ -140,9 +163,82 @@ class GenerateBoxLabels
                 unitsLabel: BoxLabelPayload::salesUnits($item->sales_qty_per_pack_unit, $item->sales_unit, $item->sales_packaging_unit, (new Quantity((string) $factor->units_per_box))->display()),
             );
 
-            // Box codes continue the lot's sequence across batches (the order row is locked).
-            $first = (int) BoxLabel::query()->where('production_order_id', $order->id)->where('lot_code', $lotCode)->max('sequence') + 1;
-            $boxes = array_map(fn (int $n) => ['code' => BoxLot::boxCode($lotCode, $n), 'token' => BoxQr::newToken()], range($first, $first + $labels - 1));
+            // Control de corrida y consecutivo de cajas (trazabilidad de faltantes y reinicio)
+            $currentRun = (int) ($order->current_box_run ?? 1);
+            if ($currentRun < 1) {
+                $currentRun = 1;
+            }
+
+            if ($restartSequence) {
+                $maxLotRun = (int) BoxLabel::query()->where('lot_code', $lotCode)->max('run_number');
+                $hasExisting = $maxLotRun > 0
+                    || BoxLabel::query()->where('production_order_id', $order->id)->where('lot_code', $lotCode)->exists();
+                $currentRun = $hasExisting ? max($currentRun + 1, $maxLotRun + 1) : 1;
+                $first = 1;
+                $isReset = $hasExisting;
+            } else {
+                $maxSeq = (int) BoxLabel::query()
+                    ->where('production_order_id', $order->id)
+                    ->where('lot_code', $lotCode)
+                    ->where('run_number', $currentRun)
+                    ->max('sequence');
+                // Si la corrida no tiene registros aun pero hay de corridas anteriores y no es reset
+                if ($maxSeq === 0) {
+                    $maxSeq = (int) BoxLabel::query()->where('production_order_id', $order->id)->where('lot_code', $lotCode)->max('sequence');
+                }
+                $first = $maxSeq + 1;
+                $isReset = false;
+            }
+
+            $lastSeq = $first + $labels - 1;
+            $boxes = [];
+            $seenTokens = [];
+            for ($n = $first; $n <= $lastSeq; $n++) {
+                do {
+                    $token = BoxQr::newToken();
+                } while (isset($seenTokens[$token]));
+                $seenTokens[$token] = true;
+                $boxes[] = ['code' => BoxLot::boxCode($lotCode, $n), 'token' => $token];
+            }
+
+            // Garantizar 100% unicidad de qr_token contra etiquetas ya existentes en la base de datos
+            foreach (array_chunk(array_keys($seenTokens), 500) as $tokenChunk) {
+                $collisions = BoxLabel::query()->whereIn('qr_token', $tokenChunk)->pluck('qr_token')->all();
+                if ($collisions !== []) {
+                    $collisionSet = array_flip($collisions);
+                    foreach ($boxes as $idx => $boxEntry) {
+                        if (isset($collisionSet[$boxEntry['token']])) {
+                            do {
+                                $candidate = BoxQr::newToken();
+                            } while (isset($seenTokens[$candidate]) || BoxLabel::query()->where('qr_token', $candidate)->exists());
+                            $seenTokens[$candidate] = true;
+                            $boxes[$idx]['token'] = $candidate;
+                        }
+                    }
+                }
+            }
+
+            $unitsDisplay = (new Quantity((string) $factor->units_per_box))->display();
+            $defaultUnitsLine = $payload->unitsText();
+            $effectiveItemCode = ($customItemCode !== null && $customItemCode !== '') ? $customItemCode : $item->code;
+            $effectiveItemDescription = ($customItemDescription !== null && $customItemDescription !== '') ? $customItemDescription : $item->description;
+            $hasCustomUnits = $customUnitsText !== null && $customUnitsText !== '' && $customUnitsText !== $defaultUnitsLine;
+            $effectiveUnitsLabel = $hasCustomUnits ? $customUnitsText : $payload->unitsLabel;
+            $effectiveExtraText = ($extraText !== null && $extraText !== '') ? $extraText : null;
+
+            $zplPayload = new BoxLabelPayload(
+                orderRef: $order->ref,
+                itemCode: $effectiveItemCode,
+                itemDescription: $effectiveItemDescription,
+                unitsPerBox: $unitsDisplay,
+                uomName: $order->uom_name ?? $item->inventory_uom,
+                lotCode: $lotCode,
+                barcode: $boxCode,
+                expirationDate: $expirationDate,
+                unitsLabel: $effectiveUnitsLabel,
+                extraText: $effectiveExtraText,
+            );
+            $renderedZpl = BoxLabelZpl::renderBoxes($zplPayload, $productionDate, $boxes);
 
             $batch = new BoxLabelBatch;
             $batch->forceFill([
@@ -159,29 +255,62 @@ class GenerateBoxLabels
                 'uom_name' => $payload->uomName,
                 'barcode' => $payload->barcode,
                 'labels' => $labels,
+                'first_sequence' => $first,
+                'last_sequence' => $lastSeq,
+                'run_number' => $currentRun,
+                'is_reset' => $isReset,
                 // The printed text every label of the batch shares (each adds its box code). The QR
                 // itself carries only each box's token.
                 'qr_payload' => $payload->encode(),
-                'zpl' => BoxLabelZpl::renderBoxes($payload, $productionDate, $boxes),
+                'zpl' => $renderedZpl,
                 'generated_by' => $user->id,
                 'generated_at' => now(),
             ])->save();
 
+            if ($effectiveItemCode !== $item->code || $effectiveItemDescription !== $item->description || $effectiveExtraText !== null || $hasCustomUnits) {
+                BoxLabelZplOverride::save(
+                    $batch->id,
+                    $effectiveItemCode,
+                    $effectiveItemDescription,
+                    $hasCustomUnits ? (string) $effectiveUnitsLabel : $defaultUnitsLine,
+                    $effectiveExtraText ?? '',
+                    $renderedZpl,
+                );
+            }
+
+            $now = now();
+            $boxRows = [];
             foreach ($boxes as $i => $box) {
-                (new BoxLabel)->forceFill([
+                $boxRows[] = [
                     'box_label_batch_id' => $batch->id,
                     'production_order_id' => $order->id,
                     'lot_code' => $lotCode,
                     'sequence' => $first + $i,
+                    'run_number' => $currentRun,
                     'code' => $box['code'],
                     'qr_token' => $box['token'],
-                ])->save();
+                    'created_at' => $now,
+                ];
             }
+
+            foreach (array_chunk($boxRows, 500) as $chunk) {
+                BoxLabel::query()->insert($chunk);
+            }
+
+            $order->forceFill([
+                'last_box_sequence' => $lastSeq,
+                'current_box_run' => $currentRun,
+                'last_box_labels_at' => now(),
+            ])->save();
 
             $this->trace->record($ctx, TraceEventType::BoxLabelsGenerated, $order, context: [
                 'box_codes' => [$boxes[0]['code'], $boxes[count($boxes) - 1]['code']],
                 'box_label_batch_id' => $batch->id,
                 'labels' => $labels,
+                'first_sequence' => $first,
+                'last_sequence' => $lastSeq,
+                'run_number' => $currentRun,
+                'is_reset' => $isReset,
                 'lot_code' => $payload->lotCode,
                 ...($lotCode === $defaultLot ? [] : ['default_lot_code' => $defaultLot]),
                 // Over the suggestion is allowed (misprints, damaged boxes) and stays on record.

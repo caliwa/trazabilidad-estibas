@@ -32,8 +32,9 @@ final class BoxLabelPayload
         public readonly string $barcode,
         public readonly CarbonImmutable $expirationDate,
         public readonly ?string $boxCode = null,
-        // Units printed on the label: "24 UND (CAJA)" from the item's sales data (salesUnits()).
+        // Units printed on the label: "24 UND (CAJA)" from the item's sales data (salesUnits()) or preview override.
         public readonly ?string $unitsLabel = null,
+        public readonly ?string $extraText = null,
     ) {}
 
     /**
@@ -72,7 +73,19 @@ final class BoxLabelPayload
      */
     public function withBox(string $boxCode): self
     {
-        return new self($this->orderRef, $this->itemCode, $this->itemDescription, $this->unitsPerBox, $this->uomName, $this->lotCode, $this->barcode, $this->expirationDate, $boxCode, $this->unitsLabel);
+        return new self(
+            $this->orderRef,
+            $this->itemCode,
+            $this->itemDescription,
+            $this->unitsPerBox,
+            $this->uomName,
+            $this->lotCode,
+            $this->barcode,
+            $this->expirationDate,
+            $boxCode,
+            $this->unitsLabel,
+            $this->extraText,
+        );
     }
 
     public function content(): string

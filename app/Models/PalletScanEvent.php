@@ -82,7 +82,24 @@ class PalletScanEvent extends Model
     /** What people read on the label (Caja 33128293-0007); the read itself is identified by the QR token. */
     public function boxCodeForDisplay(): string
     {
-        return $this->boxLabel->code ?? $this->external_event_id;
+        if ($this->boxLabel !== null) {
+            return $this->boxLabel->code;
+        }
+
+        $raw = $this->external_event_id;
+        if (strlen($raw) === 32 && ctype_xdigit($raw)) {
+            return BoxLabel::query()->where('qr_token', $raw)->value('code') ?? $raw;
+        }
+
+        return $raw;
+    }
+
+    /**
+     * Resuelve el código legible de la caja para accesors Blade heredados.
+     */
+    public function getBoxCodeDisplayAttribute(): string
+    {
+        return $this->boxCodeForDisplay();
     }
 
     /**

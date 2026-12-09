@@ -230,21 +230,20 @@ class BoxLabelsTest extends TestCase
         $this->assertStringContainsString('^LL640', $batch->zpl);
         $this->assertStringContainsString('^CI28', $batch->zpl);
         // The QR carries only the box token (like the pallet QR).
-        $this->assertStringContainsString('^BQN,2,6^FH_^FDMA,'.$first.'^FS', $batch->zpl);
+        $this->assertStringContainsString('^BQN,2,8^FH_^FDMA,'.$first.'^FS', $batch->zpl);
         $this->assertStringNotContainsString('^FDMA,OF 33128', $batch->zpl);
         // EAN-14 as ITF-14: check digit already in the data, (01) and the digits underneath, no bearer-bar box.
-        $this->assertStringContainsString('^B2N,150,N,N,N^FD'.$batch->barcode.'^FS', $batch->zpl);
+        $this->assertStringContainsString('^B2N,90,N,N,N^FD'.$batch->barcode.'^FS', $batch->zpl);
         $this->assertSame(0, substr_count($batch->zpl, '^GB'), 'Sin recuadro alrededor del código');
         $this->assertStringContainsString('^FD(01)'.$batch->barcode.'^FS', $batch->zpl);
         $this->assertStringContainsString('^FDGELATINA OLIMPICA SIN SABOR 30 GR^FS', $batch->zpl);
         $this->assertStringContainsString('^FDLOTE: 33128293^FS', $batch->zpl);
         $this->assertStringContainsString('^FDCAJA : 24 UNIDADES^FS', $batch->zpl);
-        // One label per box: its own token in the QR and its box code printed under it.
+        // One label per box: each gets its own token in the QR, without printing the readable box sequence.
         $this->assertSame(25, substr_count($batch->zpl, '^XA'));
         $this->assertSame(25, substr_count($batch->zpl, '^PQ1,0,1,Y'));
         $this->assertSame(25, count(array_unique($tokens)));
-        $this->assertStringContainsString('^FDCaja 33128293-0001^FS', $batch->zpl);
-        $this->assertStringContainsString('^FDCaja 33128293-0025^FS', $batch->zpl);
+        $this->assertStringNotContainsString('^FDCaja ', $batch->zpl);
         $this->assertStringContainsString('^FDMA,'.BoxQr::payload((string) $tokens[24]).'^FS', $batch->zpl);
     }
 
