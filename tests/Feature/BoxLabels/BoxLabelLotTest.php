@@ -65,6 +65,15 @@ class BoxLabelLotTest extends TestCase
                 return $this->test->zebraAnswer();
             }
 
+            public function printChunk(string $ip, int $port, string $chunkZpl, int $expectedLabels, bool $skipPreCheck = false): array
+            {
+                $answer = $this->test->zebraAnswer();
+
+                return $answer['success']
+                    ? ['success' => true, 'status' => 'CHUNK_COMPLETED', 'message' => 'ok', 'printed_count' => $expectedLabels, 'sent_count' => $expectedLabels, 'remaining_in_chunk' => 0]
+                    : ['success' => false, 'status' => 'CONNECTION_FAILED', 'message' => $answer['message'], 'printed_count' => 0, 'remaining_in_chunk' => $expectedLabels, 'error_reason' => $answer['message']];
+            }
+
             public function getPrinterStatus(string $ip, int $port = 9100, float $timeout = 1.0, bool $fast = false): array
             {
                 return ['online' => true, 'status_label' => 'Lista'];
